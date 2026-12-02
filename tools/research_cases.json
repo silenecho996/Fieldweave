@@ -1,0 +1,42 @@
+{
+  "retrieval": [
+    {"id": "contours-from-slices", "case": "FIN", "question": "手头是带人工描线的腹部 CT 切片，我想让算法帮我勾肝的边界，该从什么模型起步？", "expect": "MED", "targets": ["MED-01", "MED-07"]},
+    {"id": "contours-in-volume", "case": "EPI", "question": "我想连着读完整个 CT 体积来划分肝脏，不希望每层独立预测，有哪些模型可选？", "expect": "MED", "targets": ["MED-08", "MED-02"]},
+    {"id": "boxes-not-masks", "case": "MED", "question": "CT 里只要找出可疑病灶大概在哪，输出一个矩形框即可，这种任务可以用什么网络？", "expect": "MED", "targets": ["MED-09"]},
+    {"id": "multisequence-mri", "case": "FIN", "question": "多序列磁共振上描出脑胶质瘤的范围，哪种现成分割框架值得先做基线？", "expect": "MED", "targets": ["MED-06"]},
+    {"id": "explicit-hyphenated-method", "case": "FIN", "question": "nnU‑Net 为什么适合先做基线？", "expect": "MED", "targets": ["MED-06"]},
+    {"id": "lesion-region-to-vision", "case": "FIN", "question": "医学影像里的病灶区域识别对应计算机视觉中的什么任务？", "expect": "MED", "mode": "concept", "targets": ["图像分割"]},
+    {"id": "seasonality-paraphrase", "case": "MED", "question": "几个年份里每到冬天曲线都会冲高，想用历史的每周汇总病例数预估短期走势，该用什么时间序列模型？", "expect": "EPI", "targets": ["EPI-04"]},
+    {"id": "extra-count-variance", "case": "MED", "question": "历史公共卫生计数的方差明显大于均值，泊松拟合还是太紧，有什么替代模型？", "expect": "EPI", "targets": ["EPI-06"]},
+    {"id": "before-after-trend", "case": "FIN", "question": "我有某公共卫生政策实施前后各一段按月记录，怎样估计实施后水平和趋势分别有没有变？", "expect": "EPI", "targets": ["EPI-09"]},
+    {"id": "weather-covariate", "case": "FIN", "question": "用历史公开的每月发病计数研究温湿度与发病率的关联，各地区人口不同，该用哪种回归？", "expect": "EPI", "targets": ["EPI-05"]},
+    {"id": "credit-probability", "case": "MED", "question": "手里有老借款人最后有没有逾期的标签，想用能解释的基线给新申请人估个概率，怎么建模？", "expect": "FIN", "targets": ["FIN-01", "FIN-20"]},
+    {"id": "unlabeled-transactions", "case": "EPI", "question": "支付流水没标记哪些交易不寻常，怎样筛出少数可疑交易供人工核查？", "expect": "FIN", "targets": ["FIN-04", "FIN-05"]},
+    {"id": "financial-news", "case": "MED", "question": "想把财经新闻里的情绪变成市场风险的量化信号，可以用什么文本模型？", "expect": "FIN", "targets": ["FIN-08"]},
+    {"id": "risk-on-graphs", "case": "EPI", "question": "拿机构间的交易关系画成网络，想研究损失如何由一家机构传到另一家机构，可以选哪些模型？", "expect": "FIN", "targets": ["FIN-07"]},
+    {"id": "stress-scenario", "case": "MED", "question": "如果假设市场突然大跌，我想模拟极端情景下的损失和资金缺口，应该采用什么评估方法？", "expect": "FIN", "targets": ["FIN-10"]}
+  ],
+  "ordinary": [
+    {"id": "greeting", "case": "MED", "question": "你好，今天过得怎么样？"},
+    {"id": "arithmetic", "case": "FIN", "question": "把 125 加上 43，再除以 4"},
+    {"id": "writing-on-topic", "case": "MED", "question": "帮我写一封邮件，约同学周五讨论医学影像小组汇报"},
+    {"id": "generic-calendar", "case": "EPI", "question": "用表格帮我排一下周一到周五的自习计划"},
+    {"id": "travel", "case": "FIN", "question": "到火车站之前还需要提前多久出门？"},
+    {"id": "no-accidental-label", "case": "FIN", "question": "把‘金融风险’翻译成英文"}
+  ],
+  "follow_up": [
+    {"id": "ordinal-through-ack", "history": "imaging", "case": "FIN", "question": "第二个有什么局限？", "route": "knowledge", "focus": ["MED-07"], "turns_back": 2},
+    {"id": "named-evidence", "history": "imaging", "case": "FIN", "question": "上面 [MED-08] 用起来有什么前提？", "route": "knowledge", "focus": ["MED-08"], "turns_back": 2},
+    {"id": "explicit-comparison", "history": "imaging", "case": "EPI", "question": "把第一种和第三种按标注要求比较一下", "route": "knowledge", "focus": ["MED-01", "MED-08"], "turns_back": 2},
+    {"id": "deictic-edit", "history": "imaging", "case": "FIN", "question": "这几个选项整理成一张表", "route": "knowledge", "turns_back": 2},
+    {"id": "new-topic", "history": "imaging", "case": "MED", "question": "换个话题，帮我想一个朋友生日祝福", "route": "general", "turns_back": 0}
+  ],
+  "citations": [
+    {"id": "grounded-citation", "answer": "可参考 [{hit}]。", "accepted": true},
+    {"id": "recognizes-chinese-brackets", "answer": "可参考【{hit}】。", "accepted": true},
+    {"id": "missing-citation", "answer": "这个模型肯定可以。", "accepted": false},
+    {"id": "nonexistent-same-case", "answer": "可参考 [{hit}, MED-9999]。", "accepted": false},
+    {"id": "unretrieved-existing-id", "answer": "可参考 [{hit}]，另外 [FIN-01] 也证明了这个结论。", "accepted": false},
+    {"id": "unretrieved-external-id", "answer": "可参考 [{hit}] 和 [EXT-99]。", "accepted": false}
+  ]
+}

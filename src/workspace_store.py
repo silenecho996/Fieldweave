@@ -245,7 +245,7 @@ def normalize_turn(value):
         if (not isinstance(response.get("results"), list) or not isinstance(response.get("references"), list)
                 or ("local_sources" in response and not isinstance(response["local_sources"], list))):
             raise WorkspaceError(400, "回答记录格式不正确。")
-        clean["response"] = response
+        clean["response"] = {key: value for key, value in response.items() if key != "thinking"}
     if turn.get("error"):
         clean["error"] = field_text(turn["error"], "错误提示", 500)
     if "response" not in clean and "error" not in clean:
@@ -256,6 +256,14 @@ def normalize_turn(value):
     except (ValueError, UnicodeError, RecursionError) as error:
         raise WorkspaceError(400, "回答记录含有无法保存的内容。") from error
     return clean, stored
+
+
+def load_turn(data):
+    turn = json.loads(data)
+    response = turn.get("response")
+    if isinstance(response, dict):
+        response.pop("thinking", None)
+    return turn
 
 
 def file_contents(payload):
@@ -600,7 +608,7 @@ class WorkspaceStore:
     def chat_data(self, db, chat_id):
         chat = dict(self.chat_row(db, chat_id))
         chat["turns"] = [
-            json.loads(row["data"]) for row in
+            load_turn(row["data"]) for row in
             db.execute("SELECT data FROM turns WHERE chat_id=? ORDER BY ordinal", (chat_id,))
         ]
         return chat
@@ -613,7 +621,7 @@ class WorkspaceStore:
         with self.connect() as db:
             self.chat_row(db, chat_id)
             rows = db.execute("SELECT data FROM turns WHERE chat_id=? ORDER BY ordinal DESC LIMIT 12", (chat_id,))
-            return [json.loads(row["data"]) for row in reversed(rows.fetchall())]
+            return [load_turn(row["data"]) for row in reversed(rows.fetchall())]
 
     def new_chat(self, payload):
         payload = ensure_object(payload)
@@ -912,7 +920,7 @@ class WorkspaceStore:
             if not cursor.rowcount:
                 raise WorkspaceError(404, "找不到该文件。")
 
-    def local_sources(self, chat_id, question):
+    def local_sources(self, chat_id, question, *, file_id=None):
         with self.connect() as db:
             chat = self.chat_row(db, chat_id)
             files = db.execute(
@@ -920,13 +928,14 @@ class WorkspaceStore:
                 SELECT id, name, preview, terms
                 FROM files
                 WHERE preview IS NOT NULL AND (chat_id=? OR project_id=?)
+                  AND (? IS NULL OR id=?)
                 ORDER BY created_at DESC
                 LIMIT 80
                 """,
-                (chat_id, chat["project_id"]),
+                (chat_id, chat["project_id"], file_id, file_id),
             ).fetchall()
         terms = search_terms(question)
-        if not terms:
+        if not terms and not file_id:
             return []
         matches = []
         for file in files:
@@ -935,13 +944,26 @@ class WorkspaceStore:
             except (TypeError, ValueError):
                 file_terms = search_terms(file["preview"])
             # Skip line-by-line tokenization unless the file as a whole matches.
-            if not terms & file_terms:
+            if not file_id and not terms & file_terms:
                 continue
-            excerpts = re.findall(r"[^\r\n]{1,420}", file["preview"])
-            score, excerpt = max(
-                ((len(terms & search_terms(excerpt)), excerpt.strip()) for excerpt in excerpts), default=(0, ""),
-            )
-            if score and excerpt:
+            excerpts = [line.strip() for line in re.findall(r"[^\r\n]{1,420}", file["preview"]) if line.strip()]
+            ranked = sorted(((len(terms & search_terms(line)), index, line)
+                             for index, line in enumerate(excerpts)),
+                            key=lambda pair: pair[0], reverse=True)
+            if not ranked:
+                continue
+            score = ranked[0][0]
+            if score or file_id:
+                excerpt = ranked[0][2]
+                if file_id:
+                    pieces = []
+                    previous = None
+                    for _, index, line in sorted(ranked[:3], key=lambda pair: pair[1]):
+                        if previous is not None and index > previous + 1:
+                            pieces.append("…")
+                        pieces.append(line)
+                        previous = index
+                    excerpt = "\n".join(pieces)
                 matches.append((score, {"id": file["id"], "name": file["name"], "excerpt": excerpt}))
         matches.sort(key=lambda hit: hit[0], reverse=True)
         return [file for _, file in matches[:3]]

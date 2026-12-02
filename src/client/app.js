@@ -170,17 +170,20 @@ function updateInput() {
 }
 
 function updateControls() {
-  for (const id of ["go-home", "new-chat", "new-project", "show-files", "show-literature",
+  for (const id of ["go-home", "new-chat", "open-tools", "new-project", "show-files", "show-literature",
     "attach-file", "file-manager-upload", "chat-search", "open-search", "export-chat",
     "show-candidates", "show-compare", "show-alignment", "show-method-docs",
     "show-bulk-import", "show-knowledge", "show-trash"]) {
     byId(id).disabled = !ready || busy;
   }
   byId("export-chat").disabled = !ready || busy || !active.id;
+  byId("answer-file").disabled = !ready || busy || loading;
+  if (typeof updateFileAnswerHint === "function") updateFileAnswerHint();
   byId("chat-actions").disabled = !ready || busy || !active.id;
   byId("rail-settings").disabled = !ready || busy || modelPending;
   byId("export-workspace").classList.toggle("is-disabled", !ready || busy);
   byId("export-workspace").setAttribute("aria-disabled", String(!ready || busy));
+  byId("export-workspace").tabIndex = ready && !busy ? 0 : -1;
   if (!active.id && !active.project_id) byId("go-home").setAttribute("aria-current", "page");
   else byId("go-home").removeAttribute("aria-current");
   byId("editor-save").disabled = busy;

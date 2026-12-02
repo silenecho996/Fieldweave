@@ -51,6 +51,11 @@ class ModelError(Exception):
         self.status = status
 
 
+class ModelOutputLimit(ModelError):
+    def __init__(self):
+        super().__init__(502, "模型达到输出上限，未完成回答")
+
+
 class RejectRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -164,7 +169,7 @@ def request_json(profile, path, payload=None, *, timeout=12):
         raise ModelError(502, "模型接口没有返回可读的 JSON") from error
 
 
-def generate(profile, system, content):
+def generate(profile, system, content, *, timeout=None):
     provider = profile.provider
     default_tokens = 2048 if provider in {"deepseek", "compatible"} else 8192
     tokens = {"none": default_tokens, "low": 4096, "medium": 6144, "high": 8192, "max": 8192}[profile.effort]
@@ -181,9 +186,11 @@ def generate(profile, system, content):
         if provider == "deepseek" or profile.effort != "none":
             payload["reasoning_effort"] = profile.effort
         path = "/chat/completions"
-    result = request_json(profile, path, payload, timeout=100 if profile.effort == "none" else 150)
+    result = request_json(profile, path, payload, timeout=timeout or (100 if profile.effort == "none" else 150))
     try:
         if provider == "anthropic":
+            if result.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
+                raise ModelOutputLimit()
             blocks = result["content"]
             answer = "\n".join(
                 block["text"] for block in blocks
@@ -192,7 +199,10 @@ def generate(profile, system, content):
                 block["thinking"] for block in blocks
                 if block.get("type") == "thinking" and isinstance(block.get("thinking"), str))
         else:
-            message = result["choices"][0]["message"]
+            choice = result["choices"][0]
+            if choice.get("finish_reason") in ("length", "max_tokens", "max_output_tokens"):
+                raise ModelOutputLimit()
+            message = choice["message"]
             answer = message.get("content")
             thinking = message.get("reasoning_content") or message.get("reasoning") or ""
             if isinstance(thinking, list):

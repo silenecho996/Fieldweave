@@ -22,6 +22,16 @@ function fileDownload(id) {
   return anchor;
 }
 
+function updateFileAnswerHint() {
+  const selected = Boolean(byId("answer-file").value);
+  const hint = byId("file-share-hint");
+  hint.textContent = modelConfigured ? "本轮摘录会发送给当前模型" : "本轮在本机提取文件摘录";
+  hint.hidden = !selected;
+  byId("keyboard-hint").hidden = selected;
+}
+
+byId("answer-file").addEventListener("change", updateFileAnswerHint);
+
 function renderFileSurfaces() {
   const available = visibleFiles();
   const count = byId("file-count");
@@ -34,6 +44,14 @@ function renderFileSurfaces() {
     button("file-chip", file.name, () => openFiles(file.id)),
   ));
   chips.hidden = !attached.length;
+  const select = byId("answer-file");
+  const selection = select.value;
+  const readable = available.filter((file) => file.preview_available);
+  select.replaceChildren(new Option("文件问答", ""), ...readable.map((file) => new Option(file.name, file.id)));
+  select.hidden = !readable.length;
+  select.value = readable.some((file) => file.id === selection) ? selection : "";
+  select.title = "选择一份文件，仅为本轮提供相关摘录。已连接模型时，摘录会发给当前模型";
+  updateFileAnswerHint();
   const dialog = byId("files-dialog");
   if (dialog.open) renderFileList();
 }

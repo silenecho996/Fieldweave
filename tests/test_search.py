@@ -68,6 +68,33 @@ class SearchRankingTests(unittest.TestCase):
         ]
         self.assertEqual(search("请比较 U-Net 的适用条件", entries)[0]["entry_id"], "MED-01")
 
+    def test_method_names_accept_unicode_dashes_and_joined_spellings(self):
+        entries = [
+            entry("MED-01", "MED", "U-Net", "肝脏分割", "CT 分割"),
+            entry("MED-06", "MED", "nnU-Net", "多序列影像分割", "MRI 图像分割"),
+        ]
+        for spelling in ("ｎｎＵ－Ｎｅｔ", "nnU‑Net", "nnUNet", "nnU Net"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(search(spelling, entries), [entries[1]])
+
+    def test_explicit_records_follow_mention_order_when_other_terms_match(self):
+        results = search("比较［ＭＥＤ－０９］和 MED-01，并参考传播研究", self.ENTRIES)
+        self.assertEqual([item["entry_id"] for item in results], ["MED-09", "MED-01"])
+
+    def test_exact_bibliographic_title_and_identifiers(self):
+        item = entry(
+            "MED-01", "MED", "分割框架", "图像分割", "医学影像",
+            evidence="Learning Dense Volumetric Segmentation from Sparse Annotation（2016）\n"
+                     "https://doi.org/10.1000/example.1\nhttps://doi.org/10.48550/arXiv.1234.56789",
+        )
+        for query in (
+            "Learning Dense Volumetric Segmentation from Sparse Annotation",
+            "请找 DOI 10.1000/example.1。",
+            "能看一下 https://arxiv.org/pdf/1234.56789v2.pdf 吗",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(search(query, [item]), [item])
+
     def test_single_incidental_rationale_bigram_is_not_relevant(self):
         entries = [
             entry("FIN-14", "FIN", "XGBoost", "信用违约预测", "信用风险",

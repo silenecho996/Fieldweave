@@ -101,6 +101,24 @@ class RoutingTests(unittest.TestCase):
     def test_unrelated_question_has_no_scope(self):
         self.assertIsNone(automatic_scope("今天天气怎么样", self.entries, "MED", ()))
 
+    def test_ambiguous_words_do_not_ground_ordinary_or_unindexed_topics(self):
+        for question in ("Python 里如何处理异常", "软件上线前怎么做压力测试", "昨天有什么新闻",
+                         "我想用股票价格做时间序列预测"):
+            with self.subTest(question=question):
+                self.assertIsNone(automatic_scope(question, self.entries, "FIN", ()))
+
+    def test_doi_routes_to_the_stored_case(self):
+        scope = automatic_scope("帮我找到原文 10.1109/ICDM.2008.17", self.entries, "MED", ())
+        self.assertEqual(scope[:2], ("FIN", "method"))
+
+    def test_plain_topic_change_does_not_inherit_previous_study(self):
+        recent = [{
+            "question": "比较肝脏分割方法",
+            "response": {"retrieval_case": "MED", "mode": "method", "source": "local",
+                         "results": [{"method": "U-Net", "entry_id": "MED-01"}]},
+        }]
+        self.assertIsNone(automatic_scope("那我晚饭吃什么好", self.entries, "MED", recent))
+
     def test_ordinal_follow_up_resolves_entry(self):
         recent = [{
             "question": "肝脏分割有哪些方法？",
@@ -122,6 +140,20 @@ class RoutingTests(unittest.TestCase):
             "results": [{"entry_id": "MED-01"}],
         }}]
         self.assertIsNone(follow_up_scope("换个话题：第二种方法", self.entries, recent))
+
+    def test_numbered_generated_reply_controls_order(self):
+        recent = [{
+            "question": "比较肝脏分割方法",
+            "response": {
+                "retrieval_case": "MED", "mode": "method", "source": "deepseek",
+                "answer": "1. **3D U-Net** [MED-02]\n2. **U-Net** [MED-01]",
+                "results": [{"method": "U-Net", "entry_id": "MED-01"},
+                            {"method": "3D U-Net", "entry_id": "MED-02"}],
+            },
+        }]
+        _, _, query = follow_up_scope("第一种有什么限制？", self.entries, recent)
+        self.assertIn("[MED-02]", query)
+        self.assertNotIn("[MED-01]", query)
 
 
 class ReferenceTests(unittest.TestCase):

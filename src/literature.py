@@ -9,12 +9,13 @@ import json
 from pathlib import Path
 import re
 from threading import Lock
+from unicodedata import normalize
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
-from search import search_terms
+from search import normalize_search_text, paper_identifiers, phrase_matches, search_terms
 from workspace_store import WorkspaceError, WorkspaceStore, ensure_object, field_text
 
 
@@ -64,7 +65,7 @@ FIELD_ALIASES = {
     "轮廓": "segmentation", "影像": "imaging", "计算机断层": "computed tomography",
     "磁共振": "magnetic resonance imaging", "超声": "ultrasound",
     "病灶": "lesion", "病变": "lesion", "肿瘤": "tumor", "结节": "nodule",
-    "前列腺": "prostate", "胰腺": "pancreas", "脑": "brain", "肾": "kidney",
+    "前列腺": "prostate", "胰腺": "pancreas", "脑": "brain", "肾": "kidney", "脾脏": "spleen",
     "检测": "detection", "定位": "localization", "分类": "classification",
     "识别": "recognition", "标注": "annotation", "三维": "3d", "体素": "voxel",
     "深度学习": "deep learning", "神经网络": "neural network", "卷积": "convolutional",
@@ -86,6 +87,16 @@ STOPWORDS = {
     "study", "studies", "paper", "article", "research", "method", "methods", "model",
     "models", "data", "dataset", "datasets", "analysis", "result", "results",
 }
+TECHNICAL_TERM = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*\+*")
+SHORT_TECHNICAL_TERMS = {"ct", "rt", "2d", "3d"}
+DISTINCTIVE_METHODS = {"arima", "deeplab", "deeplesion", "epiestim", "sarima", "transunet", "unet", "unet++", "unetr"}
+EVIDENCE_REQUEST_WORDS = {"compare", "explain", "find", "give", "original", "please", "search", "show", "tell"}
+ANATOMICAL_TERMS = {
+    "brain": "brain", "hepatic": "liver", "kidney": "kidney", "liver": "liver",
+    "pancreas": "pancreas", "pancreatic": "pancreas", "prostate": "prostate", "prostatic": "prostate",
+    "renal": "kidney", "spleen": "spleen", "splenic": "spleen",
+}
+ABSTRACT_EXCERPT_LENGTH = 1200
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS literature_articles (
     id TEXT PRIMARY KEY,
@@ -191,16 +202,24 @@ def arxiv_records(data):
     return records
 
 
-def fetch_records(provider, query, limit):
+def publication_filters(year_range, start_name, end_name):
+    start, end = year_range or (None, None)
+    return [f"{name}:{year}-{day}" for name, year, day in (
+        (start_name, start, "01-01"), (end_name, end, "12-31")) if year is not None]
+
+
+def fetch_records(provider, query, limit, *, year_range=None):
     if provider == "Europe PMC":
         params = {"query": f"TITLE_ABS:({query}) AND OPEN_ACCESS:Y", "format": "json",
                   "resultType": "core", "pageSize": limit}
         url = EUROPE_PMC + "search?" + urlencode(params)
     elif provider == "Crossref":
-        params = {"query.bibliographic": query, "filter": "type:journal-article", "rows": limit}
+        dates = publication_filters(year_range, "from-pub-date", "until-pub-date")
+        params = {"query.bibliographic": query, "filter": ",".join(["type:journal-article", *dates]), "rows": limit}
         url = CROSSREF + "?" + urlencode(params)
     elif provider == "OpenAlex":
-        params = {"search": query, "filter": "type:article", "per-page": limit}
+        dates = publication_filters(year_range, "from_publication_date", "to_publication_date")
+        params = {"search": query, "filter": ",".join(["type:article", *dates]), "per-page": limit}
         url = OPENALEX + "?" + urlencode(params)
     elif provider == "arXiv":
         params = {"search_query": f'all:"{query}"', "start": 0, "max_results": limit,
@@ -419,6 +438,47 @@ def unpack(row):
     return {**json.loads(row["data"]), "collected_at": row["collected_at"], "has_fulltext": bool(row["has_fulltext"])}
 
 
+def catalog_key(value):
+    return normalize("NFKC", value).casefold()
+
+
+def catalog_filter(value):
+    query = catalog_key(field_text(value, "已入库资料的筛选词", 200))
+    doi, count = re.subn(r"^(?:https?://)?(?:dx\.)?doi\.org/|^doi:\s*", "", query)
+    if count:
+        query = catalog_key(unquote(doi))
+    return tuple(dict.fromkeys(query.split()))
+
+
+def citation_metadata(article, raw):
+    provider = article["provider"]
+    names = []
+    fields = {}
+    if provider == "Crossref":
+        names = [", ".join(filter(None, (person.get("family"), person.get("given"))))
+                 or person.get("name") for person in raw.get("author", [])[:50]]
+        fields = {"volume": raw.get("volume"), "issue": raw.get("issue"), "pages": raw.get("page")}
+    elif provider == "Europe PMC":
+        names = [", ".join(filter(None, (person.get("lastName"), person.get("firstName") or person.get("initials"))))
+                 or person.get("fullName") for person in (raw.get("authorList") or {}).get("author", [])[:50]]
+        journal = raw.get("journalInfo") or {}
+        fields = {"volume": journal.get("volume"), "issue": journal.get("issue"), "pages": raw.get("pageInfo")}
+    elif provider == "OpenAlex":
+        names = [(person.get("author") or {}).get("display_name") for person in (raw.get("authorships") or [])[:50]]
+        biblio = raw.get("biblio") or {}
+        fields = {"volume": biblio.get("volume"), "issue": biblio.get("issue"),
+                  "pages": "-".join(filter(None, (biblio.get("first_page"), biblio.get("last_page"))))}
+    elif provider == "arXiv":
+        names = (raw.get("authors") or [])[:50]
+    elif provider == "Zenodo":
+        names = [person.get("name") for person in (raw.get("metadata") or {}).get("creators", [])[:50]]
+
+    authors = [name for item in names if (name := clean(item, 200))]
+    if not authors and article.get("authors"):
+        authors = [name.strip() for name in article["authors"].split(", ") if name.strip()]
+    return {"authors": authors, **{key: clean(value, 80) for key, value in fields.items()}}
+
+
 class LiteratureStore:
     def __init__(self, workspace):
         self.workspace = workspace
@@ -438,7 +498,7 @@ class LiteratureStore:
                    SELECT article_id FROM literature_records WHERE provider='Zenodo')"""
         )
 
-    def list(self, case_code, kind="article", offset=0, limit=None):
+    def list(self, case_code, kind="article", offset=0, limit=None, *, filter_text=""):
         provider, query = case_settings(case_code, kind)
         if type(offset) is not int or offset < 0:
             raise WorkspaceError(400, "分页起点不正确")
@@ -448,17 +508,30 @@ class LiteratureStore:
             """FROM literature_cases c JOIN literature_articles a ON a.id=c.article_id
                WHERE c.case_code=? AND c.kind=?"""
         )
+        tokens = catalog_filter(filter_text)
         with self.workspace.connect() as conn:
-            total = conn.execute("SELECT count(*) " + base_sql, (case_code, kind)).fetchone()[0]
+            params = [case_code, kind]
+            collection_total = conn.execute("SELECT count(*) " + base_sql, params).fetchone()[0]
+            total = collection_total
+            if tokens:
+                def matches(raw):
+                    record = json.loads(raw)
+                    searchable = catalog_key("\n".join(str(record.get(key) or "")
+                                                       for key in ("title", "authors", "doi")))
+                    return all(token in searchable for token in tokens)
+
+                conn.create_function("literature_matches", 1, matches)
+                base_sql += " AND literature_matches(a.data)"
+                total = conn.execute("SELECT count(*) " + base_sql, params).fetchone()[0]
             sql = ("SELECT a.data, a.collected_at, a.fulltext IS NOT NULL AS has_fulltext "
                    + base_sql + " ORDER BY a.collected_at DESC, a.rowid DESC")
-            params = [case_code, kind]
             if limit is not None:
                 sql += " LIMIT ? OFFSET ?"
                 params.extend((limit, offset))
             articles = [unpack(row) for row in conn.execute(sql, params)]
         return {
             "articles": articles, "provider": provider, "default_query": query,
+            "collection_total": collection_total,
             "total": total, "offset": offset, "limit": limit,
             "has_more": offset + len(articles) < total,
         }
@@ -612,12 +685,17 @@ class LiteratureStore:
                 "SELECT data, collected_at, fulltext IS NOT NULL AS has_fulltext, fulltext FROM literature_articles WHERE id=?",
                 (article_id,),
             ).fetchone()
+            if row is None:
+                raise WorkspaceError(404, "找不到这篇文献")
+            article = unpack(row)
+            source = conn.execute(
+                "SELECT data FROM literature_records WHERE article_id=? AND provider=?",
+                (article_id, article["provider"]),
+            ).fetchone()
             imported = {file["file_id"] for file in conn.execute(
                 "SELECT file_id FROM literature_data_files WHERE article_id=?", (article_id,),
             )}
-        if row is None:
-            raise WorkspaceError(404, "找不到这篇文献")
-        article = unpack(row)
+        article["citation"] = citation_metadata(article, json.loads(source["data"]) if source else {})
         if row["fulltext"]:
             fulltext = json.loads(row["fulltext"])
             article["fulltext"] = {key: fulltext.get(key, "") for key in
@@ -704,27 +782,113 @@ class LiteratureStore:
         return token[:-1] if len(token) > 4 and token.endswith("s") else token
 
     @classmethod
-    def _match_count(cls, terms, text):
-        tokens = {
-            token for token in search_terms(text)
-            if re.fullmatch(r"[a-z0-9]{3,}", token) and token not in STOPWORDS
+    def _related_terms(cls, text):
+        return {
+            cls._stem(token).replace("-", "").replace("_", "")
+            for token in search_terms(text)
+            if token not in STOPWORDS and (
+                token in SHORT_TECHNICAL_TERMS or (len(token) >= 3 and TECHNICAL_TERM.fullmatch(token)))
         }
-        return len(terms & {cls._stem(token) for token in tokens})
+
+    @classmethod
+    def _match_count(cls, terms, text):
+        return len(terms & cls._related_terms(text))
+
+    @classmethod
+    def _evidence_terms(cls, text):
+        terms = cls._related_terms(text) - EVIDENCE_REQUEST_WORDS
+        return {ANATOMICAL_TERMS.get(term, term) for term in terms}
+
+    @classmethod
+    def _evidence_relevance(cls, question, terms, targets, title, abstract):
+        normalized_title = normalize_search_text(title)
+        if len(normalized_title) >= 12 and len(search_terms(normalized_title)) >= 2:
+            if phrase_matches(question, normalized_title):
+                return (2, 0, 0)
+        if not terms:
+            return None
+        in_title = terms & cls._evidence_terms(title)
+        in_abstract = terms & cls._evidence_terms(abstract)
+        matches = in_title | in_abstract
+        if targets and (not targets & in_title or not targets <= matches):
+            return None
+        if len(matches) >= 2 and in_title and len(matches) * 3 >= len(terms):
+            return (1, len(matches), 4 * len(in_title) + len(in_abstract))
+        if in_title & DISTINCTIVE_METHODS and len(terms) == 1:
+            return (1, 1, 4 + len(in_abstract))
+        return None
+
+    def evidence(self, case_code, question, limit=6):
+        """Select abstract-backed local literature. A missing case searches all collected articles."""
+        if (case_code is not None and case_code not in CASES) or type(limit) is not int or limit <= 0:
+            return []
+        question = normalize_search_text(unquote(question))
+        if not question:
+            return []
+        identifiers = paper_identifiers(question)
+        aliases = " ".join(term for label, term in FIELD_ALIASES.items() if label in question)
+        terms = self._evidence_terms(f"{question} {aliases}") if not identifiers else set()
+        targets = terms.intersection(ANATOMICAL_TERMS.values())
+        with self.workspace.connect() as conn:
+            rows = conn.execute(
+                """SELECT a.id, a.data FROM literature_articles a WHERE EXISTS (
+                       SELECT 1 FROM literature_cases c
+                       WHERE c.article_id=a.id AND c.kind='article' AND (? IS NULL OR c.case_code=?)
+                   )""",
+                (case_code, case_code),
+            ).fetchall()
+        ranked = []
+        for row in rows:
+            article = json.loads(row["data"])
+            title = (article.get("title") or "").strip()
+            abstract = (article.get("abstract") or "").strip()[:ABSTRACT_EXCERPT_LENGTH]
+            doi = article.get("doi") or ""
+            url = article.get("url") or ("https://doi.org/" + quote(doi, safe="/") if doi else "")
+            if not (title and abstract and url.startswith(("https://", "http://"))):
+                continue
+            if identifiers:
+                article_ids = paper_identifiers(normalize_search_text(unquote(f"{doi} {url}")))
+                relevance = (3, 0, 0) if identifiers & article_ids else None
+            else:
+                relevance = self._evidence_relevance(question, terms, targets, title, abstract)
+            if relevance is None:
+                continue
+            ranked.append((relevance, title.casefold(), row["id"], {
+                "article_id": row["id"], "title": title, "abstract": abstract, "url": url, "doi": doi,
+                "authors": article.get("authors") or "", "year": article.get("year") or "",
+                "venue": article.get("venue") or article.get("journal") or "", "provider": article.get("provider") or "",
+            }))
+        ranked.sort(key=lambda record: (*(-value for value in record[0]), record[1], record[2]))
+        sources = []
+        seen = set()
+        for _, _, article_id, source in ranked:
+            key = normalize_search_text(unquote(source["doi"])) or article_id
+            if key in seen:
+                continue
+            seen.add(key)
+            sources.append({"id": f"LIB-{len(sources) + 1}", **source})
+            if len(sources) == limit:
+                break
+        return sources
 
     def related(self, case_code, question):
+        if case_code not in CASES:
+            return []
+        identifiers = paper_identifiers(normalize_search_text(unquote(question)))
         aliases = " ".join(term for label, term in FIELD_ALIASES.items() if label in question)
-        terms = {
-            token for token in search_terms(f"{question} {aliases}")
-            if re.fullmatch(r"[a-z0-9]{3,}", token) and token not in STOPWORDS
-        }
-        terms = {self._stem(token) for token in terms}
-        if not terms or case_code not in CASES:
+        terms = self._related_terms(f"{question} {aliases}") if not identifiers else set()
+        if not identifiers and not terms:
             return []
         scored = []
         for article in self.list(case_code)["articles"]:
-            score = 3 * self._match_count(terms, article.get("title", "")) \
-                + self._match_count(terms, article.get("abstract", "")) \
-                + 2 * self._match_count(terms, " ".join(article.get("topics") or []))
+            if identifiers:
+                # An explicit identifier is a source lookup, not a keyword from its slug.
+                source = unquote(f"{article.get('doi', '')} {article.get('url', '')}")
+                score = bool(identifiers & paper_identifiers(normalize_search_text(source)))
+            else:
+                score = (3 * self._match_count(terms, article.get("title", ""))
+                         + self._match_count(terms, article.get("abstract", ""))
+                         + 2 * self._match_count(terms, " ".join(article.get("topics") or [])))
             if score:
                 scored.append((score, article))
         ranked = sorted(scored, key=lambda record: record[0], reverse=True)[:10]

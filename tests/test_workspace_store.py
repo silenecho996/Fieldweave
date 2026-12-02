@@ -58,6 +58,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.store.update_chat(chat["id"], payload)["turns"]), 1)
         self.assertEqual(len(self.store.update_chat(chat["id"], payload)["turns"]), 1)
 
+    def test_provider_trace_is_omitted_from_new_and_legacy_chat_turns(self):
+        chat = self.store.new_chat({})
+        turn = self.turn()
+        turn["response"]["thinking"] = "provider trace"
+        saved = self.store.update_chat(chat["id"], {"turn": turn})
+        self.assertNotIn("thinking", saved["turns"][0]["response"])
+        with self.store.connect(write=True) as db:
+            db.execute("UPDATE turns SET data=? WHERE chat_id=?", (json.dumps(turn), chat["id"]))
+        self.assertNotIn("thinking", self.store.chat(chat["id"])["turns"][0]["response"])
+        self.assertNotIn("thinking", self.store.recent_turns(chat["id"])[0]["response"])
+
     def test_truncate_chat_keeps_earlier_turns(self):
         chat = self.store.new_chat({"case_code": "MED", "mode": "auto"})
         for question in ("第一问", "第二问", "第三问"):
@@ -389,6 +400,18 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(preview)
         name, content, content_type = self.store.raw(file["id"])
         self.assertEqual((name, content, content_type), ("figure.png", payload, "image/png"))
+
+    def test_selected_file_excerpts_are_limited_to_the_chat_and_its_project(self):
+        project = self.store.project({"name": "试验"})
+        active = self.store.new_chat({"case_code": "MED", "project_id": project["id"]})
+        other = self.store.new_chat({"case_code": "MED", "project_id": project["id"]})
+        data = base64.b64encode("温度记录\n样本总数为 60".encode("utf-8")).decode("ascii")
+        selected = self.store.upload({"project_id": project["id"], "name": "study.txt", "data": data})
+        unrelated = self.store.upload({"chat_id": other["id"], "name": "private.txt", "data": data})
+        sources = self.store.local_sources(active["id"], "总结这份资料", file_id=selected["id"])
+        self.assertEqual([source["id"] for source in sources], [selected["id"]])
+        self.assertIn("样本总数为 60", sources[0]["excerpt"])
+        self.assertEqual(self.store.local_sources(active["id"], "总结这份资料", file_id=unrelated["id"]), [])
 
 
 class PdfExtractionTests(unittest.TestCase):

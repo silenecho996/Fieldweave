@@ -5,6 +5,8 @@ const literatureCase = byId("literature-case");
 const literatureKinds = byId("literature-kinds");
 const literatureMessage = byId("literature-message");
 const literatureQuery = byId("literature-query");
+const literatureFilter = byId("literature-filter");
+const literatureResultsStatus = byId("literature-results-status");
 const literatureCollect = byId("collect-literature");
 const literatureList = byId("literature-list");
 const literatureDetail = byId("literature-detail");
@@ -18,10 +20,13 @@ const candidatesList = byId("candidates-list");
 const candidatesHint = byId("candidates-hint");
 let literatureRevision = 0;
 let literatureSelection = "";
+let literatureDetailRevision = 0;
 let collectingLiterature = false;
 let candidateArticle = null;
 let literatureTotal = 0;
 let literatureLoadingMore = false;
+let literatureFilterTimer;
+let appliedLiteratureFilter = "";
 const LITERATURE_PAGE_SIZE = 30;
 
 function articleLink(url, label) {
@@ -33,8 +38,54 @@ function articleLink(url, label) {
   return link;
 }
 
+function literatureDoiUrl(article) {
+  return article.doi ? "https://doi.org/" + article.doi.split("/").map(encodeURIComponent).join("/") : "";
+}
+
+function literatureCitation(article) {
+  const { volume, issue, pages } = article.citation || {};
+  const venue = article.journal || article.venue || (article.provider === "Zenodo" ? "Zenodo" : "");
+  const issueLabel = (volume || "") + (issue ? `(${issue})` : "");
+  const publication = [venue, issueLabel, pages].filter(Boolean).join(", ");
+  const citation = [article.authors, article.year && `(${article.year})`, article.title, publication]
+    .filter(Boolean).map((part) => /[.!?。！？]$/.test(part) ? part : part + ".").join(" ");
+  return [citation, literatureDoiUrl(article) || article.url].filter(Boolean).join(" ");
+}
+
+function literatureRIS(article) {
+  const { authors = [], volume, issue, pages } = article.citation || {};
+  const dataset = article.provider === "Zenodo";
+  const preprint = article.provider === "arXiv";
+  const [startPage, endPage] = (pages || "").split(/\s*[-–—]\s*/, 2);
+  const fields = [
+    ["TY", dataset ? "DATA" : (preprint ? "UNPD" : "JOUR")],
+    ["TI", article.title],
+    ...authors.map((author) => ["AU", author]),
+    ["PY", article.year], ["T2", preprint ? "" : article.journal || article.venue],
+    ["DB", dataset ? "Zenodo" : (preprint ? "arXiv" : "")],
+    ["VL", volume], ["IS", issue], ["SP", startPage], ["EP", endPage],
+    ["DO", article.doi], ["UR", article.url || literatureDoiUrl(article)],
+  ];
+  return fields.filter(([, value]) => value).map(([tag, value]) =>
+    `${tag}  - ${String(value).replace(/[\r\n\u2028\u2029]+/g, " ").trim()}\r\n`).join("") + "ER  - \r\n";
+}
+
+function downloadLiteratureRIS(article) {
+  const blob = new Blob([literatureRIS(article)], { type: "application/x-research-info-systems;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = element("a");
+  link.href = url;
+  link.download = `fieldweave-${article.id.slice(0, 12)}.ris`;
+  link.hidden = true;
+  literatureDetail.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function articleDetails(article) {
   const title = element("h3", "", article.title);
+  title.tabIndex = -1;
   const meta = element("p", "file-meta", [
     article.journal || article.venue, article.year, article.provider,
     article.citation_count ? "引用 " + article.citation_count : "",
@@ -43,13 +94,35 @@ function articleDetails(article) {
   const topics = article.topics?.length
     ? element("p", "file-meta", "主题：" + article.topics.join(" · "))
     : null;
-  const links = element("div", "reference-links");
+  const links = element("div", "literature-detail-actions");
   for (const link of [
     articleLink(article.url, "查看来源"),
-    articleLink(article.doi ? "https://doi.org/" + article.doi.split("/").map(encodeURIComponent).join("/") : "", "DOI"),
+    articleLink(literatureDoiUrl(article), "DOI"),
   ]) {
     if (link) links.append(link);
   }
+  const citationStatus = element("span", "literature-citation-status");
+  citationStatus.setAttribute("role", "status");
+  const copy = button("file-action", "复制引用", async () => {
+    if (copy.hasAttribute("aria-disabled")) return;
+    copy.setAttribute("aria-disabled", "true");
+    citationStatus.textContent = "正在复制…";
+    try {
+      await copyToClipboard(literatureCitation(article), literatureDetail);
+      citationStatus.textContent = "已复制引用";
+    } catch {
+      citationStatus.textContent = "复制失败，可下载 RIS";
+    } finally {
+      copy.removeAttribute("aria-disabled");
+      if (document.activeElement === document.body && copy.isConnected) copy.focus();
+    }
+  });
+  const download = button("file-action", "下载 RIS", () => {
+    downloadLiteratureRIS(article);
+    citationStatus.textContent = "已开始下载 RIS";
+  });
+  download.title = "导入 Zotero 等文献管理工具";
+  links.append(copy, download, citationStatus);
   const summary = element("section", "literature-abstract");
   const dataset = article.provider === "Zenodo";
   summary.append(element("h4", "", dataset ? "数据说明" : "摘要"),
@@ -71,23 +144,28 @@ function articleDetails(article) {
     fulltext.append(element("p", "literature-text", article.fulltext.text));
     literatureDetail.append(fulltext);
   } else if (article.can_fetch) {
+    const progress = element("p", "file-meta literature-action-status");
+    progress.setAttribute("role", "status");
     const download = button("file-action", "采集开放全文", async () => {
-      download.disabled = true;
-      const progress = element("p", "file-meta", "正在采集全文…");
-      download.after(progress);
+      if (download.hasAttribute("aria-disabled")) return;
+      download.setAttribute("aria-disabled", "true");
+      progress.textContent = "正在采集全文…";
       try {
         const updated = await request("/api/literature/" + article.id + "/fulltext", {});
-        if (literatureSelection === article.id) {
+        if (literatureSelection === article.id && download.isConnected) {
+          const wasFocused = document.activeElement === download;
           articleDetails(updated);
-          literatureDetail.querySelector("details").open = true;
+          const fulltext = literatureDetail.querySelector(".literature-fulltext");
+          fulltext.open = true;
+          if (wasFocused) fulltext.querySelector("summary").focus();
         }
       } catch (error) {
         progress.textContent = error.message;
       } finally {
-        download.disabled = false;
+        download.removeAttribute("aria-disabled");
       }
     });
-    literatureDetail.append(download);
+    literatureDetail.append(download, progress);
   }
   literatureDetail.append(
     button("file-action", "生成候选条目", () => generateCandidates([article.id])),
@@ -109,19 +187,26 @@ function datasetFiles(dataset) {
     if (file.imported) {
       const link = element("a", "file-action", "下载已入库文件");
       link.href = endpoint;
+      link.dataset.file = file.id;
       row.append(link);
     } else if (file.can_import) {
-      const status = element("p", "file-meta");
+      const status = element("p", "file-meta literature-action-status");
+      status.setAttribute("role", "status");
       const save = button("file-action", "采集原始文件", async () => {
+        if (save.hasAttribute("aria-disabled")) return;
+        save.setAttribute("aria-disabled", "true");
         status.textContent = "下载并校验中…";
-        save.disabled = true;
         try {
           const updated = await request(endpoint, {});
-          if (literatureSelection === dataset.id) articleDetails(updated);
+          if (literatureSelection === dataset.id && save.isConnected) {
+            const wasFocused = document.activeElement === save;
+            articleDetails(updated);
+            if (wasFocused) literatureDetail.querySelector(`[data-file="${CSS.escape(file.id)}"]`)?.focus();
+          }
         } catch (error) {
           status.textContent = error.message;
         } finally {
-          save.disabled = false;
+          save.removeAttribute("aria-disabled");
         }
       });
       row.append(save, status);
@@ -134,24 +219,40 @@ function datasetFiles(dataset) {
   return section;
 }
 
-async function selectArticle(id) {
+async function selectArticle(id, focusFrom = null) {
+  const revision = ++literatureDetailRevision;
+  const focusRetry = focusFrom && document.activeElement === focusFrom && literatureDetail.contains(focusFrom);
   literatureSelection = id;
-  for (const row of literatureList.querySelectorAll("button")) {
+  for (const row of literatureList.querySelectorAll("button[data-id]")) {
     row.setAttribute("aria-pressed", String(row.dataset.id === id));
   }
-  literatureDetail.replaceChildren(element("p", "file-empty", "正在读取文献…"));
+  literatureDetail.scrollTop = 0;
+  const status = element("p", "file-empty", "正在读取详情…");
+  status.setAttribute("role", "status");
+  literatureDetail.replaceChildren(status);
+  if (focusRetry) {
+    status.tabIndex = -1;
+    status.focus({ preventScroll: true });
+    focusFrom = status;
+  }
+  if (matchMedia("(max-width: 33rem)").matches) literatureDetail.scrollIntoView({ block: "nearest" });
   try {
     const article = await request("/api/literature/" + id);
-    if (literatureSelection === id) articleDetails(article);
+    if (revision !== literatureDetailRevision) return;
+    const shouldFocusDetail = focusFrom && document.activeElement === focusFrom;
+    articleDetails(article);
+    if (shouldFocusDetail) literatureDetail.querySelector("h3").focus();
   } catch (error) {
-    if (literatureSelection === id) literatureDetail.replaceChildren(element("p", "file-empty", error.message));
+    if (revision !== literatureDetailRevision) return;
+    status.textContent = error.message;
+    literatureDetail.append(button("file-action", "重新读取详情", (event) => selectArticle(id, event.currentTarget)));
   }
 }
 
 function literatureRow(article) {
-  const row = button("literature-row", null, () => selectArticle(article.id));
+  const row = button("literature-row", null, (event) => selectArticle(article.id, event.detail === 0 ? row : null));
   row.dataset.id = article.id;
-  row.setAttribute("aria-pressed", "false");
+  row.setAttribute("aria-pressed", String(literatureSelection === article.id));
   row.append(element("strong", "", article.title),
     element("small", "file-meta", [
       article.year, article.provider,
@@ -163,82 +264,122 @@ function literatureRow(article) {
 }
 
 function appendLiteratureRows(articles) {
-  for (const article of articles) literatureList.append(literatureRow(article));
+  const rows = articles.map(literatureRow);
+  const more = literatureList.querySelector(".literature-more-button");
+  if (more) more.before(...rows);
+  else literatureList.append(...rows);
+  return rows[0];
 }
 
 function appendLiteratureMore(data) {
-  literatureList.querySelector(".literature-more-button")?.remove();
+  const more = literatureList.querySelector(".literature-more-button");
+  if (more) {
+    if (data.has_more) {
+      more.removeAttribute("aria-disabled");
+      more.textContent = "加载更多";
+    } else {
+      more.remove();
+    }
+    return;
+  }
   if (!data.has_more) return;
+  literatureList.append(button("secondary-button literature-more-button", "加载更多", loadMoreLiterature));
+}
+
+function literaturePageParams(offset = 0) {
+  return new URLSearchParams({
+    case: literatureCase.value,
+    kind: literatureKinds.querySelector(":checked").value,
+    limit: LITERATURE_PAGE_SIZE,
+    offset,
+    ...(appliedLiteratureFilter && { filter: appliedLiteratureFilter }),
+  });
+}
+
+function updateLiteratureResultsStatus(data) {
   const loaded = literatureList.querySelectorAll("button[data-id]").length;
-  const more = button("secondary-button literature-more-button",
-    `加载更多（已显示 ${loaded} / ${data.total}）`, loadMoreLiterature);
-  more.type = "button";
-  literatureList.append(more);
+  const label = appliedLiteratureFilter ? `匹配 ${data.total} 条` : `已入库 ${data.total} 条`;
+  literatureResultsStatus.textContent = data.has_more ? `${label} · 已显示 ${loaded} 条` : label;
 }
 
 async function loadMoreLiterature() {
   if (literatureLoadingMore) return;
   const revision = literatureRevision;
-  const code = literatureCase.value;
-  const kind = literatureKinds.querySelector(":checked").value;
   const loaded = literatureList.querySelectorAll("button[data-id]").length;
+  const loadButton = literatureList.querySelector(".literature-more-button");
+  if (!loadButton) return;
   literatureLoadingMore = true;
-  literatureList.querySelector(".literature-more-button")?.setAttribute("disabled", "true");
+  loadButton.setAttribute("aria-disabled", "true");
+  loadButton.textContent = "正在加载…";
   try {
-    const query = "?case=" + encodeURIComponent(code)
-      + "&kind=" + kind + "&limit=" + LITERATURE_PAGE_SIZE + "&offset=" + loaded;
-    const data = await request("/api/literature" + query);
+    const data = await request("/api/literature?" + literaturePageParams(loaded));
     if (revision !== literatureRevision) return;
     literatureTotal = data.total;
-    appendLiteratureRows(data.articles);
+    const firstNew = appendLiteratureRows(data.articles);
+    const wasFocused = document.activeElement === loadButton;
     appendLiteratureMore(data);
-    literatureMessage.textContent = [
-      "来源 " + data.provider,
-      `已加载 ${literatureList.querySelectorAll("button[data-id]").length} / ${data.total}`,
-    ].join(" · ");
+    updateLiteratureResultsStatus(data);
+    if (wasFocused) (firstNew || (data.has_more ? loadButton : literatureFilter)).focus();
   } catch (error) {
-    if (revision === literatureRevision) literatureMessage.textContent = error.message;
+    if (revision === literatureRevision) literatureResultsStatus.textContent = error.message;
   } finally {
-    literatureLoadingMore = false;
-    literatureList.querySelector(".literature-more-button")?.removeAttribute("disabled");
+    if (revision === literatureRevision) {
+      literatureLoadingMore = false;
+      if (loadButton.isConnected) {
+        loadButton.removeAttribute("aria-disabled");
+        loadButton.textContent = "加载更多";
+      }
+    }
   }
 }
 
-async function refreshLiterature({ message = "", selection = "" } = {}) {
+async function refreshLiterature({ message, selection = "", keepSelection = false, focusFrom = null } = {}) {
+  clearTimeout(literatureFilterTimer);
+  appliedLiteratureFilter = literatureFilter.value.trim();
   const revision = ++literatureRevision;
   const code = literatureCase.value;
   const kind = literatureKinds.querySelector(":checked").value;
   const dataset = kind === "dataset";
-  literatureSelection = "";
+  if (!keepSelection) {
+    literatureDetailRevision += 1;
+    literatureSelection = "";
+    literatureDetail.replaceChildren(element("p", "file-empty", dataset ? "选择一个数据集查看文件" : "选择一篇文献查看详情"));
+  }
   literatureTotal = 0;
   literatureLoadingMore = false;
   literatureCollect.disabled = true;
+  literatureExpand.disabled = true;
+  literatureGenerate.disabled = true;
   literatureExport.hidden = true;
   literatureList.replaceChildren();
-  literatureDetail.replaceChildren(element("p", "file-empty", dataset ? "选择一个数据集查看文件" : "选择一篇文献查看详情"));
-  literatureMessage.textContent = "正在读取本地记录…";
+  literatureList.scrollTop = 0;
+  literatureList.setAttribute("aria-busy", "true");
+  literatureResultsStatus.textContent = "正在读取本地记录…";
+  if (message !== undefined) literatureMessage.textContent = message;
   try {
-    const query = "?case=" + encodeURIComponent(code) + "&kind=" + kind;
-    const pageQuery = query + "&limit=" + LITERATURE_PAGE_SIZE + "&offset=0";
-    const data = await request("/api/literature" + pageQuery);
+    const data = await request("/api/literature?" + literaturePageParams());
     if (revision !== literatureRevision) return;
     literatureTotal = data.total;
     literatureQuery.placeholder = data.default_query.replaceAll('"', "");
-    literatureMessage.textContent = [message, "来源 " + data.provider,
-      "已入库 " + data.total + (dataset ? " 个数据集" : " 篇")].filter(Boolean).join(" · ");
-    literatureExport.hidden = !data.total;
-    literatureExport.href = "/api/literature/export" + query;
+    literatureExport.hidden = !data.collection_total;
+    literatureExport.href = "/api/literature/export?" + new URLSearchParams({ case: code, kind });
     literatureCollect.disabled = collectingLiterature;
     literatureExpand.disabled = collectingLiterature || dataset;
     literatureGenerate.disabled = collectingLiterature || dataset || !data.total;
     if (!data.articles.length) {
-      literatureList.append(element("p", "file-empty", "暂无记录，可直接用默认检索词开始采集"));
+      const emptyText = appliedLiteratureFilter
+        ? "这个案例下没有匹配项，试试更短的关键词"
+        : "这个案例暂未入库资料，可展开「采集公开资料」添加";
+      literatureList.append(element("p", "file-empty", emptyText));
     }
     appendLiteratureRows(data.articles);
     appendLiteratureMore(data);
-    if (selection && data.articles.some((article) => article.id === selection)) await selectArticle(selection);
+    updateLiteratureResultsStatus(data);
+    if (selection) await selectArticle(selection, focusFrom);
   } catch (error) {
-    if (revision === literatureRevision) literatureMessage.textContent = error.message;
+    if (revision === literatureRevision) literatureResultsStatus.textContent = error.message;
+  } finally {
+    if (revision === literatureRevision) literatureList.removeAttribute("aria-busy");
   }
 }
 
@@ -251,20 +392,34 @@ function openLiterature(caseCode = active.case_code, selection = "") {
   literatureCase.value = caseCode;
   if (!literatureCase.value) literatureCase.selectedIndex = 0;
   literatureQuery.value = "";
+  literatureFilter.value = "";
+  if (!collectingLiterature) literatureMessage.textContent = "";
   if (selection) literatureKinds.querySelector('[value="article"]').checked = true;
   if (!literatureDialog.open) literatureDialog.showModal();
-  refreshLiterature({ selection });
+  const focusFrom = document.activeElement;
+  if (!selection) literatureFilter.focus({ preventScroll: true });
+  refreshLiterature({ selection, focusFrom });
 }
 
 byId("show-literature").addEventListener("click", () => openLiterature());
 byId("literature-close").addEventListener("click", () => literatureDialog.close());
 literatureCase.addEventListener("change", () => {
   literatureQuery.value = "";
-  refreshLiterature();
+  refreshLiterature({ message: "" });
 });
 literatureKinds.addEventListener("change", () => {
   literatureQuery.value = "";
-  refreshLiterature();
+  refreshLiterature({ message: "" });
+});
+literatureFilter.addEventListener("input", () => {
+  clearTimeout(literatureFilterTimer);
+  literatureFilterTimer = setTimeout(() => {
+    if (literatureFilter.value.trim() !== appliedLiteratureFilter) refreshLiterature({ keepSelection: true });
+  }, 200);
+});
+byId("literature-filter-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  refreshLiterature({ keepSelection: true });
 });
 byId("literature-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -703,9 +858,13 @@ const knowledgeEntryForm = byId("knowledge-entry-form");
 let knowledgeEntries = [];
 let knowledgeCoverage = [];
 let knowledgeEditing = null;
+let knowledgeTask = null;
 
-function openKnowledge() {
+function openKnowledge({ caseCode = "", taskKey = "" } = {}) {
   if (!ready || busy) return;
+  knowledgeEntries = [];
+  knowledgeCoverage = [];
+  knowledgeTask = taskKey ? { caseCode, key: taskKey } : null;
   const all = element("option", "", "全部案例");
   all.value = "";
   knowledgeCase.replaceChildren(all, ...cases.map((item) => {
@@ -713,7 +872,7 @@ function openKnowledge() {
     option.value = item.code;
     return option;
   }));
-  knowledgeCase.value = "";
+  knowledgeCase.value = cases.some((item) => item.code === caseCode) ? caseCode : "";
   knowledgeFilter.value = "";
   knowledgeShowInactive.checked = false;
   if (!knowledgeDialog.open) knowledgeDialog.showModal();
@@ -721,6 +880,7 @@ function openKnowledge() {
 }
 
 async function loadKnowledge() {
+  byId("knowledge-task-filter").hidden = true;
   knowledgeMeta.textContent = "正在读取…";
   knowledgeList.replaceChildren(element("p", "file-empty", "正在读取知识库…"));
   knowledgeCoverageEl.replaceChildren(element("p", "coverage-empty", "正在统计覆盖情况…"));
@@ -731,6 +891,7 @@ async function loadKnowledge() {
     ]);
     knowledgeEntries = data.entries;
     knowledgeCoverage = coverage.cases || [];
+    renderKnowledgeCoverage();
     renderKnowledge();
   } catch (error) {
     knowledgeMeta.textContent = error.message;
@@ -739,23 +900,27 @@ async function loadKnowledge() {
   }
 }
 
-function coverageTask(task) {
-  const row = element("div", "coverage-task is-" + task.status);
-  const head = element("div", "coverage-task-head");
+function coverageTask(item, task, onTask) {
+  const row = button("coverage-task is-" + task.status, null, () => onTask(item, task));
+  row.dataset.coverageCase = item.code;
+  row.dataset.coverageTask = task.key;
+  row.setAttribute("aria-label", `${item.label} · ${task.label}，${task.count} 条，目标 ${task.target} 条`);
+  const head = element("span", "coverage-task-head");
   head.append(
     element("span", "coverage-task-label", task.label),
     element("span", "coverage-task-count", `${task.count}/${task.target}`),
   );
-  const bar = element("div", "coverage-bar");
-  const fill = element("span");
-  fill.style.width = Math.min(100, Math.round(100 * task.count / Math.max(1, task.target))) + "%";
-  bar.append(fill);
-  row.append(head, bar);
-  if (task.gap) row.append(element("span", "coverage-gap", `缺口 ${task.gap}`));
+  const meter = element("meter", "coverage-meter");
+  meter.min = 0;
+  meter.max = Math.max(1, task.target);
+  meter.value = Math.min(task.count, meter.max);
+  meter.setAttribute("aria-hidden", "true");
+  row.append(head, meter);
+  if (task.gap) row.append(element("span", "coverage-gap", task.count ? `还差 ${task.gap} 条` : "暂无支撑"));
   return row;
 }
 
-function renderCoverage(container, caseFilter, casesData = knowledgeCoverage) {
+function renderCoverage(container, caseFilter, casesData, onTask) {
   if (!container) return;
   const allowed = Array.isArray(caseFilter)
     ? new Set(caseFilter)
@@ -774,10 +939,18 @@ function renderCoverage(container, caseFilter, casesData = knowledgeCoverage) {
         `覆盖 ${Math.round((item.coverage || 0) * 100)}% · 缺口 ${item.gaps.length} 项`),
     );
     const tasks = element("div", "coverage-tasks");
-    tasks.append(...item.tasks.map(coverageTask));
+    tasks.append(...item.tasks.map((task) => coverageTask(item, task, onTask)));
     block.append(head, tasks);
     return block;
   }));
+}
+
+function renderKnowledgeCoverage() {
+  renderCoverage(knowledgeCoverageEl, knowledgeCase.value, knowledgeCoverage, (item, task) => {
+    const selected = knowledgeTask?.caseCode === item.code && knowledgeTask.key === task.key;
+    knowledgeTask = selected ? null : { caseCode: item.code, key: task.key };
+    renderKnowledge();
+  });
 }
 
 function knowledgeMatches(entry) {
@@ -793,10 +966,22 @@ function renderKnowledge() {
   const local = knowledgeEntries.filter((entry) => entry.origin === "local").length;
   const inactive = knowledgeEntries.filter((entry) => !entry.active).length;
   knowledgeMeta.textContent = `原始 ${knowledgeEntries.length - local} 条 · 工作台 ${local} 条 · 停用 ${inactive} 条`;
-  renderCoverage(knowledgeCoverageEl, knowledgeCase.value);
-  const visible = knowledgeEntries.filter(knowledgeMatches);
+  const selectedCase = knowledgeCoverage.find((item) => item.code === knowledgeTask?.caseCode);
+  const task = selectedCase?.tasks.find((item) => item.key === knowledgeTask.key);
+  const ids = task ? new Set(task.entry_ids) : null;
+  const visible = knowledgeEntries.filter((entry) => (!ids || ids.has(entry.entry_id)) && knowledgeMatches(entry));
+  for (const row of knowledgeCoverageEl.querySelectorAll("[data-coverage-task]")) {
+    row.setAttribute("aria-pressed", String(Boolean(task && row.dataset.coverageCase === selectedCase.code
+      && row.dataset.coverageTask === task.key)));
+  }
+  byId("knowledge-task-filter").hidden = !task;
+  if (task) {
+    byId("knowledge-task-status").textContent =
+      `${selectedCase.label} · ${task.label} · 显示 ${visible.length} / ${task.count} 条支撑条目`;
+  }
   if (!visible.length) {
-    knowledgeList.replaceChildren(element("p", "file-empty", "没有匹配的知识条目"));
+    knowledgeList.replaceChildren(element("p", "file-empty",
+      task?.count === 0 ? "该任务还没有入库的支撑条目" : "没有匹配的知识条目"));
     return;
   }
   knowledgeList.replaceChildren(...visible.map((entry) => {
@@ -916,9 +1101,18 @@ knowledgeEntryForm.addEventListener("submit", async (event) => {
   }
 });
 
-byId("show-knowledge").addEventListener("click", openKnowledge);
+byId("show-knowledge").addEventListener("click", () => openKnowledge());
 byId("knowledge-close").addEventListener("click", () => knowledgeDialog.close());
-knowledgeCase.addEventListener("change", renderKnowledge);
+knowledgeCase.addEventListener("change", () => {
+  if (knowledgeCase.value && knowledgeTask?.caseCode !== knowledgeCase.value) knowledgeTask = null;
+  renderKnowledgeCoverage();
+  renderKnowledge();
+});
+byId("knowledge-clear-task").addEventListener("click", () => {
+  knowledgeTask = null;
+  renderKnowledge();
+  knowledgeFilter.focus();
+});
 knowledgeFilter.addEventListener("input", renderKnowledge);
 knowledgeShowInactive.addEventListener("change", renderKnowledge);
 byId("knowledge-entry-cancel").addEventListener("click", () => knowledgeEntryDialog.close());

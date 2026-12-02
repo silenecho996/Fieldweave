@@ -5,14 +5,28 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from context import SRC  # noqa: F401  (adds src/ to sys.path)
 
 from literature import (
     LiteratureStore, STOPWORDS, article_record, arxiv_records, dataset_record,
-    inverted_abstract,
+    fetch_records, inverted_abstract,
 )
 from workspace_store import WorkspaceError, WorkspaceStore
+
+
+class LiteratureRequestTests(unittest.TestCase):
+    def test_explicit_years_are_sent_to_supported_providers(self):
+        fixtures = [
+            ("OpenAlex", b'{"results":[]}', "type:article,from_publication_date:2023-01-01,to_publication_date:2024-12-31"),
+            ("Crossref", b'{"message":{"items":[]}}', "type:journal-article,from-pub-date:2023-01-01,until-pub-date:2024-12-31"),
+        ]
+        for provider, payload, expected in fixtures:
+            with self.subTest(provider=provider), patch("literature.download", return_value=payload) as download:
+                self.assertEqual(fetch_records(provider, "sampling", 12, year_range=(2023, 2024)), [])
+                query = parse_qs(urlsplit(download.call_args.args[0]).query)
+                self.assertEqual(query["filter"], [expected])
 
 ARXIV_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -129,6 +143,34 @@ class RelatedTests(unittest.TestCase):
         self.assertIn("model", STOPWORDS)
         self.assertEqual(LiteratureStore._match_count({"model"}, "model model"), 0)
 
+    def test_related_matches_method_variants_and_short_research_terms(self):
+        nested = article_data("p1", "U-Net++ for segmentation", "Nested architecture", "Europe PMC")
+        with self.store.connect(write=True) as db:
+            db.execute("INSERT INTO literature_articles (id, data) VALUES (?, ?)", ("p1", json.dumps(nested)))
+            db.execute("INSERT INTO literature_cases (case_code, article_id, kind) VALUES ('MED', 'p1', 'article')")
+        for query, expected in (("UNet++", "p1"), ("U‐Net", "a1"), ("CT", "a1")):
+            with self.subTest(query=query):
+                self.assertEqual([item["id"] for item in self.library.related("MED", query)], [expected])
+
+    def test_related_resolves_explicit_paper_identifiers_without_topic_substitutes(self):
+        doi_paper = {**article_data("p1", "A benchmark paper", "", "Crossref"),
+                     "doi": "10.1000/liver-segmentation"}
+        arxiv_paper = {**article_data("p2", "An open preprint", "", "arXiv"),
+                       "url": "https://arxiv.org/abs/2401.01234v2"}
+        with self.store.connect(write=True) as db:
+            for record in (doi_paper, arxiv_paper):
+                db.execute("INSERT INTO literature_articles (id, data) VALUES (?, ?)",
+                           (record["id"], json.dumps(record)))
+                db.execute("INSERT INTO literature_cases (case_code, article_id, kind) VALUES ('MED', ?, 'article')",
+                           (record["id"],))
+        for query, expected in (
+            ("请核对 https://doi.org/10.1000%2FLIVER-SEGMENTATION，关于肝脏分割", ["p1"]),
+            ("https://arxiv.org/pdf/2401.01234v3", ["p2"]),
+            ("10.1000/missing，关于肝脏分割", []),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual([item["id"] for item in self.library.related("MED", query)], expected)
+
     def test_related_results_are_capped_at_ten(self):
         with self.store.connect(write=True) as db:
             for index in range(12):
@@ -144,6 +186,66 @@ class RelatedTests(unittest.TestCase):
         self.assertEqual(len(related), 10)
         self.assertIn("citation_count", related[0])
         self.assertIn("open_access", related[0])
+
+
+class LiteratureEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        store = WorkspaceStore(Path(self.temp.name) / "workspace.sqlite3")
+        self.library = LiteratureStore(store)
+        papers = [
+            dict(article_data("p1", "Deep learning for liver segmentation on CT",
+                              "The paper evaluates CT segmentation in two cohorts. " * 35, "Europe PMC"),
+                 doi="10.1000/liver-ct", authors="Ada Lovelace", journal="Medical Image Analysis", url=""),
+            article_data("p2", "Deep learning for kidney segmentation", "Validation of segmentation.", "OpenAlex"),
+            article_data("p3", "Graph neural networks for credit risk", "A benchmark for credit risk.", "Crossref"),
+            article_data("p4", "CT liver segmentation protocol", "   ", "Crossref"),
+            article_data("p5", "Deep learning liver segmentation dataset", "Dataset documentation.", "Zenodo"),
+            article_data("p6", "U-Net++ on CT", "The study extends the earlier architecture.", "OpenAlex"),
+            article_data("p7", "Renal tumor detection", "CT detection of tumors.", "OpenAlex"),
+        ]
+        with store.connect(write=True) as db:
+            db.executemany("INSERT INTO literature_articles (id, data) VALUES (?, ?)",
+                           [(item["id"], json.dumps(item)) for item in papers])
+            db.executemany("INSERT INTO literature_cases (case_code, article_id, kind) VALUES (?, ?, ?)", [
+                ("MED", "p1", "article"), ("MED", "p2", "article"), ("FIN", "p3", "article"),
+                ("MED", "p4", "article"), ("MED", "p5", "dataset"), ("EPI", "p1", "article"),
+                ("MED", "p6", "article"), ("MED", "p7", "article"),
+            ])
+
+    def test_exact_title_and_doi_keep_source_metadata(self):
+        for question in ("请核对 Deep learning for liver segmentation on CT 的研究",
+                         "https://doi.org/10.1000%2FLIVER-CT"):
+            with self.subTest(question=question):
+                first = self.library.evidence("MED", question)[0]
+                self.assertEqual(first["id"], "LIB-1")
+                self.assertEqual(first["article_id"], "p1")
+                self.assertEqual(first["authors"], "Ada Lovelace")
+                self.assertEqual(first["year"], "2024")
+                self.assertEqual(first["venue"], "Medical Image Analysis")
+                self.assertEqual(first["provider"], "Europe PMC")
+                self.assertEqual(first["doi"], "10.1000/liver-ct")
+                self.assertEqual(first["url"], "https://doi.org/10.1000/liver-ct")
+                self.assertEqual(len(first["abstract"]), 1200)
+
+    def test_keywords_require_multiple_matches_or_a_distinct_method(self):
+        self.assertEqual([item["article_id"] for item in self.library.evidence("MED", "肝脏分割")], ["p1"])
+        self.assertEqual(self.library.evidence("MED", "图像分割"), [])
+        self.assertEqual(self.library.evidence("MED", "lunarscape topography"), [])
+        self.assertEqual(self.library.evidence("MED", "10.1000/missing 肝脏分割"), [])
+        self.assertEqual([item["article_id"] for item in self.library.evidence("MED", "find original U-Net++ paper")], ["p6"])
+
+    def test_named_organ_limits_topic_matches(self):
+        self.assertEqual(self.library.evidence("MED", "脾脏 CT 分割"), [])
+        self.assertEqual([item["article_id"] for item in self.library.evidence("MED", "肾肿瘤检测")], ["p7"])
+
+    def test_scope_abstract_and_kind_are_respected(self):
+        self.assertEqual(self.library.evidence("MED", "credit risk"), [])
+        self.assertEqual(self.library.evidence("UNKNOWN", "credit risk"), [])
+        self.assertEqual([item["article_id"] for item in self.library.evidence(None, "credit risk")], ["p3"])
+        self.assertEqual([item["article_id"] for item in self.library.evidence(None, "CT liver segmentation")], ["p1"])
+        self.assertEqual(self.library.evidence(None, "liver segmentation", limit=0), [])
 
 
 class ProviderRecordTests(unittest.TestCase):
@@ -237,6 +339,38 @@ class ExpandTests(unittest.TestCase):
         self.assertFalse(second["has_more"])
         with self.assertRaises(WorkspaceError):
             self.library.list("MED", limit=0)
+
+    def test_catalog_filters_all_records_before_pagination(self):
+        articles = [
+            {**EUROPE_PMC_RAW, "id": "10001", "title": "影像分割 accuracy", "doi": "10.1000/early",
+             "authorString": "Tiago Fernández"},
+            {**EUROPE_PMC_RAW, "id": "10002", "title": "MRI accuracy evaluation", "doi": "10.1000/later"},
+            {**EUROPE_PMC_RAW, "id": "10003", "title": "Other article", "doi": "10.1000/no-match"},
+        ]
+        with patch("literature.fetch_records", return_value=articles):
+            self.library.collect({"case": "MED"})
+        first = self.library.list("MED", limit=1, filter_text="ＡＣＣＵＲＡＣＹ")
+        second = self.library.list("MED", limit=1, offset=1, filter_text="accuracy")
+        self.assertEqual((first["collection_total"], first["total"], first["has_more"]), (3, 2, True))
+        self.assertEqual((second["total"], second["has_more"]), (2, False))
+        self.assertEqual(second["articles"][0]["doi"], "10.1000/early")
+        for query in ("FERNÁNDEZ 影像", "https://doi.org/10.1000%2FEARLY", "DOI: 10.1000/early"):
+            with self.subTest(query=query):
+                matches = self.library.list("MED", limit=1, filter_text=query)
+                self.assertEqual([item["doi"] for item in matches["articles"]], ["10.1000/early"])
+        self.assertEqual(self.library.list("EPI", filter_text="accuracy")["total"], 0)
+
+    def test_citation_metadata_retains_source_author_components(self):
+        article = {
+            **EUROPE_PMC_RAW,
+            "authorList": {"author": [{"lastName": "de Vries", "firstName": "Anna"}]},
+            "journalInfo": {"volume": "10", "issue": "3"}, "pageInfo": "22-29",
+        }
+        with patch("literature.fetch_records", return_value=[article]):
+            self.library.collect({"case": "MED"})
+        article_id = self.library.list("MED")["articles"][0]["id"]
+        citation = self.library.article(article_id)["citation"]
+        self.assertEqual(citation, {"authors": ["de Vries, Anna"], "volume": "10", "issue": "3", "pages": "22-29"})
 
 
 class DatasetRecordTests(unittest.TestCase):

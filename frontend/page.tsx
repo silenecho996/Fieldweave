@@ -15,38 +15,91 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
         dangerouslySetInnerHTML={{ __html: brandDefinitions }} />
       <a className="skip-link" href="#question">跳到提问</a>
       <div id="shell" className="shell">
-        <nav id="tool-rail" className="tool-rail" aria-label="工作台工具">
-          <Button variant="ghost" id="open-nav" className="rail-button" type="button" aria-label="切换侧栏" title="切换侧栏" aria-controls="sidebar" aria-expanded="false">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14"/></svg>
-          </Button>
+        <nav id="tool-rail" className="tool-rail" aria-label="工作台入口">
           <div className="rail-tools">
-            <Button variant="ghost" id="go-home" className="rail-button" type="button" aria-label="Home 首页" title="Home · 首页" disabled>
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10.6 12 4l8 6.6V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/></svg>
+            <div className="rail-entry">
+              <Button variant="ghost" id="open-nav" className="rail-button" type="button" aria-label="切换侧栏" aria-controls="sidebar" aria-expanded="false">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14"/></svg>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">切换侧栏</span>
+            </div>
+            <div className="rail-entry">
+              <Button variant="ghost" id="go-home" className="rail-button" type="button" aria-label="主页" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10.6 12 4l8 6.6V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/></svg>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">主页</span>
+            </div>
+            <div className="rail-entry">
+              <Button variant="ghost" id="new-chat" className="rail-button" type="button" aria-label="新聊天" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5M10 14l.7-3.3 6.8-6.8a1.7 1.7 0 0 1 2.4 2.4l-6.8 6.8L10 14Z"/></svg>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">新聊天</span>
+            </div>
+          </div>
+          <hr className="rail-divider" aria-hidden="true" />
+          <div className="rail-tools">
+            <div className="rail-entry">
+              <Button variant="ghost" id="show-literature" className="rail-button" type="button" aria-label="文献与数据" aria-haspopup="dialog" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19V5a2 2 0 0 1 2-2h13v18H6a2 2 0 0 1 0-4h13M8 7h7m-7 4h7"/></svg>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">文献与数据</span>
+            </div>
+            <div className="rail-entry">
+              <Button variant="ghost" id="show-files" className="rail-button" type="button" aria-label="查看文件" aria-haspopup="dialog" disabled>
+                <FolderIcon />
+                <span id="file-count" className="file-count" aria-hidden="true" hidden></span>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">文件</span>
+            </div>
+            <div className="rail-entry">
+              <Button variant="ghost" id="show-knowledge" className="rail-button" type="button" aria-label="知识库" aria-haspopup="dialog" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6.5C9.5 4.4 6.7 4 3 4.8v13c3.7-.8 6.5-.4 9 1.7 2.5-2.1 5.3-2.5 9-1.7v-13c-3.7-.8-6.5-.4-9 1.7Zm0 0v13"/></svg>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">知识库</span>
+            </div>
+            <div className="rail-entry rail-tool-group">
+              <Button variant="ghost" id="open-tools" className="rail-button" type="button" aria-label="工具" aria-controls="rail-tool-menu" aria-expanded="false" popoverTarget="rail-tool-menu" disabled>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 6.9a5 5 0 0 1-6.6 6.2l-7.2 7.2a2.4 2.4 0 0 1-3.4-3.4l7.2-7.2A5 5 0 0 1 17.2 3l-3 3.1.8 2.7 2.7.8L21 6.9Z"/></svg>
+              </Button>
+              <span className="rail-tip" aria-hidden="true">工具</span>
+              <div id="rail-tool-menu" className="rail-menu" popover="auto" role="group" aria-label="工具选项">
+                <Button variant="ghost" id="show-compare" className="rail-menu-item" type="button" aria-haspopup="dialog" disabled>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="16" rx="1"/><rect x="13" y="4" width="7" height="16" rx="1"/></svg>
+                  方法对比
+                </Button>
+                <Button variant="ghost" id="show-alignment" className="rail-menu-item" type="button" aria-haspopup="dialog" disabled>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h10a3 3 0 0 1 0 6H9"/><path d="M20 17H10a3 3 0 0 1 0-6h5"/><path d="m11 4 3 3-3 3M13 14l-3 3 3 3"/></svg>
+                  概念对齐
+                </Button>
+                <Button variant="ghost" id="show-method-docs" className="rail-menu-item" type="button" aria-haspopup="dialog" disabled>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
+                  采集方法文档
+                </Button>
+                <Button variant="ghost" id="show-bulk-import" className="rail-menu-item" type="button" aria-haspopup="dialog" disabled>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><path d="m17 15 3 3-3 3"/></svg>
+                  批量入库
+                </Button>
+              </div>
+            </div>
+          </div>
+          <div className="rail-entry rail-settings">
+            <Button variant="ghost" id="rail-settings" className="rail-button" type="button" aria-label="API 设置" aria-haspopup="dialog" disabled>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>
             </Button>
-            <Button variant="ghost" id="show-literature" className="rail-button" type="button" aria-label="文献与数据" aria-haspopup="dialog" title="文献与数据" disabled>
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19V5a2 2 0 0 1 2-2h13v18H6a2 2 0 0 1 0-4h13M8 7h7m-7 4h7"/></svg>
-            </Button>
-            <Button variant="ghost" id="show-files" className="rail-button" type="button" aria-label="查看文件" aria-haspopup="dialog" title="查看文件" disabled>
-              <FolderIcon />
-              <span id="file-count" className="file-count" aria-hidden="true" hidden></span>
-            </Button>
+            <span className="rail-tip" aria-hidden="true">API 设置</span>
           </div>
         </nav>
         <Button variant="ghost" id="nav-backdrop" className="nav-backdrop" type="button" aria-hidden="true" tabIndex={-1}></Button>
         <aside id="sidebar" className="sidebar" aria-label="项目和聊天">
           <div className="brand-row">
             <svg className="brand-lockup" role="img" aria-label="Fieldweave"><use href="#fieldweave-lockup"/></svg>
-            <Button variant="ghost" id="open-search" className="search-toggle" type="button" aria-label="搜索聊天" aria-expanded="false" aria-controls="search-panel" title="搜索聊天" disabled>
+            <Button variant="ghost" id="open-search" className="search-toggle" type="button" aria-label="搜索聊天" aria-haspopup="dialog" aria-expanded="false" aria-controls="search-sheet" title="搜索聊天" disabled>
               <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></svg>
             </Button>
             <Button variant="ghost" id="close-nav" className="icon-button close-nav" type="button" aria-label="收起侧栏">
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
             </Button>
           </div>
-          <Button variant="secondary" id="new-chat" className="new-chat" type="button" disabled>
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5M10 14l.7-3.3 6.8-6.8a1.7 1.7 0 0 1 2.4 2.4l-6.8 6.8L10 14Z"/></svg>
-            新聊天
-          </Button>
           <SidebarContent className="sidebar-content">
             <nav id="pinned-section" className="sidebar-group pinned-section" aria-labelledby="pinned-heading" hidden>
               <div className="sidebar-section-heading">
@@ -79,32 +132,12 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
               <SidebarGroupContent id="chats" className="history" />
             </nav>
           </SidebarContent>
-          <nav id="sidebar-tools" className="sidebar-tools" aria-labelledby="tools-heading">
-            <h2 id="tools-heading" className="tools-title">工具</h2>
+          <details id="sidebar-tools" className="sidebar-tools">
+            <summary className="tools-title">聊天与工作台</summary>
             <div className="tool-list">
               <Button variant="ghost" id="chat-actions" className="tool-row" type="button" aria-haspopup="dialog" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m14 6 4 4M5 19l4.2-.8L19 8.4a2.4 2.4 0 0 0-3.4-3.4L5.8 14.8 5 19Z"/></svg>
                 编辑或移动聊天
-              </Button>
-              <Button variant="ghost" id="rail-settings" className="tool-row" type="button" aria-haspopup="dialog" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>
-                API 设置
-              </Button>
-              <Button variant="ghost" id="show-compare" className="tool-row" type="button" aria-haspopup="dialog" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="16" rx="1"/><rect x="13" y="4" width="7" height="16" rx="1"/></svg>
-                方法对比
-              </Button>
-              <Button variant="ghost" id="show-alignment" className="tool-row" type="button" aria-haspopup="dialog" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h10a3 3 0 0 1 0 6H9"/><path d="M20 17H10a3 3 0 0 1 0-6h5"/><path d="m11 4 3 3-3 3M13 14l-3 3 3 3"/></svg>
-                跨学科对齐
-              </Button>
-              <Button variant="ghost" id="show-method-docs" className="tool-row" type="button" aria-haspopup="dialog" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
-                方法文档
-              </Button>
-              <Button variant="ghost" id="show-bulk-import" className="tool-row" type="button" aria-haspopup="dialog" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><path d="m17 15 3 3-3 3"/></svg>
-                批量入库
               </Button>
               <Button variant="ghost" id="export-chat" className="tool-row" type="button" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5"/><path d="M12 12v5"/><path d="m9.5 14.5 2.5 2.5 2.5-2.5"/></svg>
@@ -113,10 +146,6 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
               <Button variant="ghost" id="show-candidates" className="tool-row" type="button" aria-haspopup="dialog" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h2M10 6h10M4 12h2M10 12h10M4 18h2M10 18h10"/><path d="m3.5 6 1 1 2-2"/></svg>
                 待核对条目
-              </Button>
-              <Button variant="ghost" id="show-knowledge" className="tool-row" type="button" aria-haspopup="dialog" disabled>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h13a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2z"/><path d="M5 17h15"/></svg>
-                知识库
               </Button>
               <Button variant="ghost" id="show-trash" className="tool-row" type="button" aria-haspopup="dialog" disabled>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>
@@ -127,7 +156,7 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
                 导出工作台
               </a>
             </div>
-          </nav>
+          </details>
         </aside>
 
         <main id="workspace" className="workspace">
@@ -189,6 +218,11 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
                     <Button variant="ghost" id="attach-file" className="attach-button" type="button" aria-label="添加文件" title="添加文件" disabled>
                       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
                     </Button>
+                    <select id="answer-file" className="answer-file" aria-label="选择一份文件提问"
+                      aria-describedby="answer-file-hint" hidden>
+                      <option value="">文件问答</option>
+                    </select>
+                    <span id="answer-file-hint" className="sr-only">选择文件后，本轮按摘录回答。已连接模型时会发送相关摘录</span>
                     <div className="composer-actions">
                       <details id="model-picker" className="model-picker" name="topbar-popups">
                         <summary id="model-heading" className="model-trigger" aria-label="选择模型" aria-disabled="true">
@@ -221,7 +255,8 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
                 <input id="upload-input" type="file" accept=".pdf,.docx,.csv,.tsv,.txt,.md,.png,.jpeg,.jpg,.webp" multiple hidden />
                 <div id="composer-hint" className="composer-hint">
                   <span className="composer-drop-hint" aria-hidden="true">松开以添加到当前对话</span>
-                  <span className="keyboard-hint">Enter 发送 · Shift + Enter 换行</span>
+                  <span id="keyboard-hint" className="keyboard-hint">Enter 发送 · Shift + Enter 换行</span>
+                  <span id="file-share-hint" className="file-share-hint" hidden></span>
                 </div>
               </div>
             </div>
@@ -321,30 +356,42 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
           </Button>
         </header>
         <div className="literature-tools">
-          <fieldset id="literature-kinds" className="literature-kinds">
-            <legend className="sr-only">采集类型</legend>
-            <div className="mode-options">
-              <Label><input type="radio" name="literature-kind" value="article" defaultChecked /><span>论文</span></Label>
-              <Label><input type="radio" name="literature-kind" value="dataset" /><span>公开数据集</span></Label>
-            </div>
-          </fieldset>
-          <form id="literature-form" className="literature-form">
-            <div><Label htmlFor="literature-case">研究案例</Label><select id="literature-case" /></div>
-            <div><Label htmlFor="literature-query">英文检索词</Label><Input id="literature-query" maxLength={180} autoComplete="off" /></div>
-            <div><Label htmlFor="literature-limit">数量</Label><Input id="literature-limit" type="number" min={1} max={10} defaultValue={6} required /></div>
-            <Button variant="default" id="collect-literature" className="primary-button" type="submit" disabled>采集并入库</Button>
-          </form>
-          <div className="literature-status">
-            <p id="literature-message" role="status"></p>
-            <div className="literature-status-actions">
-              <Button variant="outline" id="generate-candidates" className="secondary-button" type="button" disabled>批量生成候选</Button>
-              <Button variant="outline" id="expand-literature" className="secondary-button" type="button" disabled>批量扩展</Button>
-              <a id="literature-export" className="file-action" hidden>导出原始记录</a>
-            </div>
+          <div className="literature-scope">
+            <fieldset id="literature-kinds" className="literature-kinds">
+              <legend className="sr-only">资料类型</legend>
+              <div className="mode-options">
+                <Label><input type="radio" name="literature-kind" value="article" defaultChecked /><span>论文</span></Label>
+                <Label><input type="radio" name="literature-kind" value="dataset" /><span>公开数据集</span></Label>
+              </div>
+            </fieldset>
+            <Label className="sr-only" htmlFor="literature-case">研究案例</Label>
+            <select id="literature-case" />
+            <a id="literature-export" className="file-action" hidden>导出原始记录</a>
           </div>
+          <details id="literature-capture" className="literature-capture">
+            <summary>采集公开资料</summary>
+            <form id="literature-form" className="literature-form">
+              <div><Label htmlFor="literature-query">英文检索词</Label><Input id="literature-query" maxLength={180} autoComplete="off" /></div>
+              <div><Label htmlFor="literature-limit">数量</Label><Input id="literature-limit" type="number" min={1} max={10} defaultValue={6} required /></div>
+              <Button variant="default" id="collect-literature" className="primary-button" type="submit" disabled>采集并入库</Button>
+            </form>
+            <div className="literature-status-actions">
+              <Button variant="outline" id="generate-candidates" className="secondary-button" type="button" title="从当前列表前 3 篇文献生成候选" disabled>批量生成候选</Button>
+              <Button variant="outline" id="expand-literature" className="secondary-button" type="button" disabled>批量扩展</Button>
+            </div>
+          </details>
+          <p id="literature-message" className="literature-status" role="status"></p>
         </div>
         <div className="literature-grid">
-          <div id="literature-list" className="literature-list" aria-label="已入库文献"></div>
+          <div className="literature-results">
+            <form id="literature-filter-form" className="literature-filter" role="search" aria-label="筛选已入库资料">
+              <Label className="sr-only" htmlFor="literature-filter">筛选已入库资料</Label>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15.2 15.2 4 4"/></svg>
+              <Input id="literature-filter" type="search" placeholder="标题、作者或 DOI" maxLength={200} autoComplete="off" aria-controls="literature-list" />
+            </form>
+            <p id="literature-results-status" className="literature-results-status" role="status" aria-atomic="true"></p>
+            <div id="literature-list" className="literature-list" aria-label="已入库资料"></div>
+          </div>
           <section id="literature-detail" className="literature-detail" aria-label="文献详情">
             <p className="file-empty">选择一篇文献查看详情</p>
           </section>
@@ -390,7 +437,17 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
           <div><Label htmlFor="knowledge-filter">筛选</Label><Input id="knowledge-filter" maxLength={80} autoComplete="off" placeholder="按编号、方法或概念筛选" /></div>
           <Label className="knowledge-toggle"><input id="knowledge-show-inactive" type="checkbox" />显示停用</Label>
         </div>
-        <div id="knowledge-coverage" className="coverage-summary" aria-live="polite"></div>
+        <section aria-labelledby="knowledge-coverage-heading" aria-describedby="knowledge-coverage-help">
+          <div className="coverage-heading">
+            <h3 id="knowledge-coverage-heading">知识覆盖</h3>
+            <p id="knowledge-coverage-help">条目数 / 目标数 · 点选任务查看支撑条目</p>
+          </div>
+          <div id="knowledge-coverage" className="coverage-summary"></div>
+        </section>
+        <div id="knowledge-task-filter" className="coverage-selection" hidden>
+          <p id="knowledge-task-status" role="status"></p>
+          <Button variant="ghost" id="knowledge-clear-task" className="file-action" type="button">清除任务筛选</Button>
+        </div>
         <div id="knowledge-list" className="knowledge-list" aria-label="知识库条目"></div>
       </dialog>
       <dialog id="knowledge-entry-dialog" className="workbench-dialog editor-dialog knowledge-entry-dialog" aria-labelledby="knowledge-entry-title">
@@ -461,6 +518,7 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
           </div>
           <section className="project-panel project-coverage-panel" aria-labelledby="project-coverage-heading">
             <h3 id="project-coverage-heading">知识覆盖</h3>
+            <p className="coverage-project-help">条目数 / 目标数 · 点选任务在知识库查看</p>
             <div id="project-coverage" className="coverage-summary"></div>
           </section>
         </div>

@@ -69,6 +69,27 @@ class ValidationTests(unittest.TestCase):
             validate_question({"case": "MED", "mode": "auto", "question": "长" * 601})
 
 
+class FileAnswerTests(unittest.TestCase):
+    def test_local_mode_returns_excerpts_without_model(self):
+        with patch.object(app, "generate") as generate:
+            result = app.file_answer("总结这份资料", None, [{"id": "x", "name": "notes.txt", "excerpt": "A"}])
+        generate.assert_not_called()
+        self.assertEqual(result["context"]["route"], "files")
+        self.assertEqual(result["local_sources"][0]["citation_id"], "FILE-1")
+
+    def test_file_answer_checks_citations_and_does_not_forward_into_unrelated_turns(self):
+        profile = SimpleNamespace(provider="deepseek")
+        sources = [{"id": "x", "name": "notes.txt", "excerpt": "private text"}]
+        with patch.object(app, "generate", return_value=("private text [FILE-1]", "")) as generate:
+            result = app.file_answer("总结这份资料", profile, sources)
+        self.assertEqual(result["source"], "deepseek")
+        self.assertEqual(json.loads(generate.call_args.args[2])["文件摘录"][0]["摘录"], "private text")
+        history = conversation_context([{"question": "总结这份资料", "response": result}])
+        self.assertNotIn("private text", str(history))
+        with patch.object(app, "generate", return_value=("[FILE-1] [FILE-12]", "")):
+            self.assertFalse(app.file_answer("总结这份资料", profile, sources)["answer"])
+
+
 class AnswerFlowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -121,6 +142,126 @@ class AnswerFlowTests(unittest.TestCase):
     def test_unknown_case_is_rejected(self):
         with self.assertRaises(RequestError):
             answer_question({"case": "XXX", "mode": "method", "question": "肝脏分割"}, self.entries)
+
+    def test_follow_up_uses_selected_previous_entry_for_all_retrieval(self):
+        question = {"case": "MED", "mode": "auto", "question": "肝脏 CT 分割有哪些方法？"}
+        first = answer_question(question, self.entries)
+        selected = first["results"][1]["entry_id"]
+        recent = [{"question": question["question"], "response": first},
+                  {"question": "谢谢你！", "response": {"answer": "不客气"}}]
+        related = []
+        def lookup(case, query):
+            related.append((case, query))
+            return {"published_sources": []}
+        response = answer_question(dict(question, question="第二种有什么限制？"), self.entries,
+                                   recent=recent, related_fetcher=lookup)
+        self.assertEqual(response["context"], {
+            "route": "knowledge", "follow_up": True, "anchor_turns_back": 2, "focus_ids": [selected],
+        })
+        self.assertEqual([item["entry_id"] for item in response["references"]], [selected])
+        self.assertEqual(related[0][0], "MED")
+        self.assertIn(first["results"][1]["method"], related[0][1])
+
+    def test_writing_request_does_not_require_literature_search(self):
+        profile = SimpleNamespace(provider="deepseek")
+        def unexpected_search(_):
+            self.fail("ordinary writing should not search for papers")
+        with patch.object(app, "generate", return_value=("邮件正文", "hidden")):
+            result = answer_question(
+                {"case": "MED", "mode": "auto", "question": "帮我写一封请假邮件"},
+                self.entries, profile, external_fetcher=unexpected_search)
+        self.assertEqual(result["answer"], "邮件正文")
+        self.assertEqual(result["context"]["route"], "general")
+
+    def test_explicit_recent_papers_search_online_with_local_hits_and_no_model(self):
+        sources = [{"id": "EXT-1", "title": "Recent segmentation paper", "year": "2026",
+                    "url": "https://example.com/paper", "abstract": "A segmentation study"}]
+        with patch.object(app, "generate") as generate, \
+                patch.object(app, "search_external_literature", return_value={"sources": sources}) as fetch:
+            result = answer_question({"case": "MED", "mode": "auto", "question": "请找2026年最新的肝脏 CT 分割论文"},
+                                     self.entries, external_fetcher=fetch)
+        generate.assert_not_called()
+        self.assertIn("肝脏 CT 分割", fetch.call_args.args[0])
+        self.assertEqual(fetch.call_args.kwargs, {"force": True, "year_range": (2026, 2026), "prefer_recent": True})
+        self.assertEqual(result["context"]["route"], "literature")
+        self.assertEqual(result["year_range"], [2026, 2026])
+        self.assertEqual(result["external_sources"], sources)
+        self.assertEqual(result["source"], "local")
+
+    def test_no_external_hit_keeps_background_and_describes_year_limit(self):
+        result = answer_question({"case": "MED", "mode": "auto", "question": "请找 2022 到 2025 年的肝脏 CT 分割论文"},
+                                 self.entries, external_fetcher=lambda *_args, **_options: {"sources": []})
+        self.assertEqual(result["context"]["route"], "knowledge")
+        self.assertTrue(result["references"])
+        self.assertIn("可能超出", result["notice"])
+
+    def test_historical_data_years_are_not_publication_filter(self):
+        with patch.object(app, "search_external_literature") as fetch:
+            result = answer_question({"case": "EPI", "mode": "auto",
+                                      "question": "用 2004–2011 年的流感发病数如何预测，附依据"},
+                                     self.entries, external_fetcher=fetch)
+        fetch.assert_not_called()
+        self.assertEqual(result["context"]["route"], "knowledge")
+
+    def test_original_paper_link_uses_prior_topic(self):
+        question = {"case": "MED", "mode": "auto", "question": "U-Net 怎么用于肝脏 CT 分割"}
+        local = answer_question(question, self.entries)
+        response = answer_question(dict(question, question="只给我原始论文的 DOI 和链接"), self.entries,
+                                   recent=[{"question": question["question"], "response": local}])
+        self.assertEqual(response["context"]["route"], "knowledge")
+        self.assertTrue(response["context"]["follow_up"])
+        self.assertTrue(response["references"])
+
+    def test_publication_year_bounds_are_inclusive_after_normalizing(self):
+        self.assertEqual(app.requested_year_range("查2020年之后的论文"), (2021, None))
+        self.assertEqual(app.requested_year_range("查2021年及以前的论文"), (None, 2021))
+        self.assertEqual(app.requested_year_range("published since 2020"), (2020, None))
+
+    def test_external_source_follow_up_reuses_current_chat_evidence(self):
+        profile = SimpleNamespace(provider="deepseek")
+        sources = [{"id": "EXT-1", "title": "Graph traversal", "url": "https://example.com/",
+                    "abstract": "Comparison of graph traversal methods"}]
+        recent = [{"question": "图遍历有什么论文？",
+                   "response": {"kind": "external", "external_sources": sources}}]
+        def unexpected_search(_):
+            self.fail("a rewrite should reuse the existing paper")
+        with patch.object(app, "generate", return_value=("可参考 [EXT-1]。", "hidden")):
+            result = answer_question(
+                {"case": "MED", "mode": "auto", "question": "用表格整理一下"},
+                self.entries, profile, recent, external_fetcher=unexpected_search)
+        self.assertEqual(result["answer"], "可参考 [EXT-1]。")
+        self.assertEqual(result["context"]["route"], "literature")
+        self.assertTrue(result["context"]["follow_up"])
+
+    def test_external_generation_with_invented_id_is_withheld(self):
+        profile = SimpleNamespace(provider="deepseek")
+        sources = [{"id": "EXT-1", "title": "Graph traversal", "url": "https://example.com/",
+                    "abstract": "Comparison of graph traversal methods"}]
+        with patch.object(app, "generate", return_value=("结论 [EXT-1] [MED-04]。", "hidden")):
+            result = app.external_answer("图遍历有什么论文？", profile, (), {"sources": sources})
+        self.assertEqual(result["answer"], "")
+        self.assertEqual(result["external_sources"], sources)
+        self.assertIn("未通过核对", result["notice"])
+
+    def test_external_metadata_only_source_cannot_support_an_answer(self):
+        profile = SimpleNamespace(provider="deepseek")
+        sources = [{"id": "EXT-1", "title": "Paper with an abstract", "abstract": "Study results"},
+                   {"id": "EXT-2", "title": "Metadata only", "abstract": "  "}]
+        with patch.object(app, "generate", return_value=("[EXT-1] [EXT-2]", "")) as generate:
+            result = app.external_answer("比较研究证据", profile, (), {"sources": sources})
+        self.assertEqual(result["external_sources"], sources)
+        self.assertEqual(result["answer"], "")
+        self.assertNotIn("EXT-2", generate.call_args.args[2])
+
+    def test_metadata_only_lists_originals_without_model_synthesis(self):
+        profile = SimpleNamespace(provider="deepseek")
+        sources = [{"id": "EXT-1", "title": "Graph traversal", "url": "https://example.com/"}]
+        with patch.object(app, "generate") as model:
+            result = app.external_answer("图遍历有什么论文？", profile, (), {"sources": sources})
+        model.assert_not_called()
+        self.assertEqual(result["answer"], "")
+        self.assertEqual(result["external_sources"], sources)
+        self.assertIn("书目信息", result["notice"])
 
 
 class KnowledgeOverlayTests(unittest.TestCase):
@@ -212,7 +353,7 @@ class BackupTests(unittest.TestCase):
 
 
 class ThinkingTests(unittest.TestCase):
-    def test_model_answer_keeps_reasoning(self):
+    def test_model_answer_omits_provider_trace(self):
         entry = next(item for item in load_entries(KNOWLEDGE_DB) if item["entry_id"] == "MED-01")
         hits = [entry]
         results = [entry]
@@ -223,14 +364,14 @@ class ThinkingTests(unittest.TestCase):
         self.assertEqual(source, "deepseek")
         self.assertEqual(answer, "推荐 [MED-01]。")
         self.assertEqual(notice, "")
-        self.assertEqual(thinking, "先分析问题。")
+        self.assertEqual(thinking, "")
 
-    def test_general_answer_keeps_reasoning(self):
+    def test_general_answer_omits_provider_trace(self):
         profile = SimpleNamespace(provider="deepseek")
         with patch.object(app, "generate", return_value=("普通回答", "普通思考")):
             result = app.general_answer("问题", profile, ())
         self.assertEqual(result["answer"], "普通回答")
-        self.assertEqual(result["thinking"], "普通思考")
+        self.assertEqual(result["thinking"], "")
         self.assertEqual(result["source"], "deepseek")
 
 

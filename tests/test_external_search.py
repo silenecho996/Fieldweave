@@ -87,6 +87,64 @@ class ExternalSearchTests(unittest.TestCase):
     def test_no_profile_returns_nothing(self):
         self.assertEqual(search_external_literature("BFS", None)["sources"], [])
 
+    def test_duplicate_doi_keeps_the_record_with_an_abstract(self):
+        def fake_fetch(provider, _query, _limit):
+            if provider == "OpenAlex":
+                return [{
+                    "id": "https://openalex.org/W1",
+                    "title": "Graph traversal",
+                    "doi": "https://doi.org/10.1000/Traversal",
+                    "publication_year": 2022,
+                }]
+            if provider == "Crossref":
+                return [{
+                    "title": ["Graph traversal"],
+                    "DOI": "10.1000/%74RAVERSAL",
+                    "abstract": "An example abstract on graph traversal.",
+                    "issued": {"date-parts": [[2022]]},
+                }]
+            return []
+
+        with patch("external_search.fetch_records", side_effect=fake_fetch):
+            result = search_external_literature("graph traversal", None, force=True)
+        self.assertEqual(len(result["sources"]), 1)
+        source = result["sources"][0]
+        self.assertEqual(source["doi"], "10.1000/traversal")
+        self.assertEqual(source["url"], "https://doi.org/10.1000/traversal")
+        self.assertEqual(source["provider"], "Crossref")
+        self.assertEqual(source["abstract"], "An example abstract on graph traversal.")
+
+    def test_force_works_without_a_model_and_applies_year_filter(self):
+        def fake_fetch(provider, _query, _limit, *, year_range):
+            self.assertEqual(year_range, (2023, 2024))
+            if provider != "Crossref":
+                return []
+            return [
+                {"title": [f"Graph traversal {label}"], "DOI": f"10.1000/{label}",
+                 "issued": {"date-parts": [[year]]}}
+                for label, year in (("old", 2022), ("alpha", 2023), ("known", 2024),
+                                    ("unknown", None), ("future", 2025))
+            ]
+
+        with patch("external_search.fetch_records", side_effect=fake_fetch), \
+                patch("external_search.generate") as generate:
+            result = search_external_literature(
+                "graph traversal", None, year_range=(2023, 2024), prefer_recent=True, force=True)
+        generate.assert_not_called()
+        self.assertTrue(result["research"])
+        self.assertEqual(result["year_range"], (2023, 2024))
+        self.assertEqual([item["year"] for item in result["sources"]], ["2024", "2023"])
+        self.assertEqual([item["id"] for item in result["sources"]], ["EXT-1", "EXT-2"])
+
+    def test_force_falls_back_when_model_declines_search(self):
+        with patch("external_search.generate",
+                   return_value=('{"research":false,"queries":[]}', "")), \
+                patch("external_search.fetch_records", return_value=[]) as fetch:
+            result = search_external_literature(
+                "graph traversal", SimpleNamespace(provider="deepseek"), force=True)
+        self.assertEqual(result["queries"], ["graph traversal"])
+        self.assertEqual(fetch.call_count, 3)
+
 
 class ExternalAnswerTests(unittest.TestCase):
     def test_answer_uses_external_sources_when_local_has_no_hit(self):

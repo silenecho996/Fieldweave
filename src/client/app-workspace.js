@@ -112,6 +112,8 @@ function chatRow(chat) {
   let more;
   more = rowIconButton("聊天操作", null, () => openChatMenu(more, chat), "⋯");
   more.classList.add("row-more-button");
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
   row.append(open, more);
   attachChatDrag(row, chat);
   attachChatRowDrop(row, chat);
@@ -136,6 +138,8 @@ function projectRow(project) {
   let more;
   more = rowIconButton("项目操作", null, () => openProjectMenu(more, project), "⋯");
   more.classList.add("row-more-button");
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
   const edit = rowIconButton("编辑项目", SIDEBAR_ICONS.edit, () => showEditor("project", project));
   row.append(toggle, more, edit);
 
@@ -173,7 +177,6 @@ function renderSidebar() {
   );
   byId("chats").replaceChildren(...independent.map(chatRow));
   byId("chats-section").hidden = !independent.length;
-  byId("new-chat").title = "开始独立聊天";
   applySectionCollapse();
 }
 
@@ -224,28 +227,36 @@ function closeSidebarMenu(restoreFocus = false) {
   sidebarMenu.remove();
   sidebarMenu = null;
   sidebarMenuAnchor = null;
+  anchor?.setAttribute("aria-expanded", "false");
+  anchor?.removeAttribute("aria-controls");
+  navigationPanel.removeAttribute("aria-owns");
   if (restoreFocus) anchor?.focus({ preventScroll: true });
 }
 
 function openSidebarMenu(anchor, items) {
   closeSidebarMenu();
   const menu = element("div", "sidebar-menu");
+  menu.id = "sidebar-row-menu";
   menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", anchor.getAttribute("aria-label"));
   for (const item of items) {
     if (item.separator) {
-      menu.append(element("div", "sidebar-menu-separator"));
+      const separator = element("div", "sidebar-menu-separator");
+      separator.setAttribute("role", "separator");
+      menu.append(separator);
       continue;
     }
     const row = element("button", "sidebar-menu-item" + (item.danger ? " is-danger" : ""), null);
     row.type = "button";
     row.setAttribute("role", "menuitem");
+    row.tabIndex = -1;
     row.disabled = Boolean(item.disabled);
     if (item.icon) row.append(iconSvg(item.icon));
     row.append(element("span", "sidebar-menu-label", item.label));
     if (item.hint) row.append(element("span", "sidebar-menu-hint", item.hint));
     row.addEventListener("click", (event) => {
       event.stopPropagation();
-      closeSidebarMenu();
+      closeSidebarMenu(true);
       item.run();
     });
     menu.append(row);
@@ -261,6 +272,9 @@ function openSidebarMenu(anchor, items) {
   menu.style.top = top + "px";
   sidebarMenu = menu;
   sidebarMenuAnchor = anchor;
+  anchor.setAttribute("aria-expanded", "true");
+  anchor.setAttribute("aria-controls", menu.id);
+  if (shell.classList.contains("nav-open")) navigationPanel.setAttribute("aria-owns", menu.id);
   menu.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
 }
 
@@ -425,16 +439,20 @@ async function persistProjectOrder(ids) {
   }
 }
 
-function downloadChatMarkdown(chat) {
-  const blob = new Blob([markdownForChat(chat)], { type: "text/markdown;charset=utf-8" });
+function downloadMarkdown(title, text) {
+  const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const anchor = element("a", "sr-only");
   anchor.href = url;
-  anchor.download = (chatTitle(chat).replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 80) || "chat") + ".md";
+  anchor.download = (title.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "-").trim().slice(0, 80) || "chat") + ".md";
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadChatMarkdown(chat) {
+  downloadMarkdown(chatTitle(chat), markdownForChat(chat));
 }
 
 async function exportChatById(chatId) {
@@ -648,12 +666,35 @@ document.addEventListener("click", (event) => {
   closeSidebarMenu();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || !sidebarMenu) return;
+  if (!sidebarMenu) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeSidebarMenu(true);
+    return;
+  }
+  if (!sidebarMenu.contains(event.target)) return;
+  if (event.key === "Tab") {
+    closeSidebarMenu(true);
+    return;
+  }
+  const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
+  if (!keys.includes(event.key)) return;
   event.preventDefault();
-  closeSidebarMenu(true);
+  const items = [...sidebarMenu.querySelectorAll("button:not(:disabled)")];
+  if (!items.length) return;
+  const current = items.indexOf(document.activeElement);
+  const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+    : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+  items[next].focus();
 });
-window.addEventListener("scroll", () => closeSidebarMenu(), true);
-window.addEventListener("resize", () => closeSidebarMenu());
+window.addEventListener("scroll", (event) => {
+  if (sidebarMenu && !(event.target instanceof Node && sidebarMenu.contains(event.target))) {
+    closeSidebarMenu(sidebarMenu.contains(document.activeElement));
+  }
+}, true);
+window.addEventListener("resize", () => {
+  if (sidebarMenu) closeSidebarMenu(sidebarMenu.contains(document.activeElement));
+});
 window.addEventListener("dragend", clearDragState);
 
 function paintWorkspace() {
@@ -773,6 +814,7 @@ function rememberDraft() {
 function switchTo(chat) {
   rememberDraft();
   active = chat;
+  byId("answer-file").value = "";
   if (!currentCase()) active.case_code = cases[0].code;
   const key = active.id || "draft:" + (active.project_id || "");
   question.value = drafts.get(key) || "";
@@ -839,34 +881,90 @@ async function ensureActiveChat() {
   return chat.id;
 }
 
-async function savePendingTurns(id) {
-  let saved;
+const pendingTurnSaves = new Map();
+
+function savePendingTurns(id) {
+  if (pendingTurnSaves.has(id)) return pendingTurnSaves.get(id);
   const queue = pendingTurns.get(id);
-  while (queue.length) {
-    const item = queue[0];
-    const data = await request(API + "/chats/" + id, item);
-    saved = data.chat;
-    queue.shift();
-    rememberChat(saved);
-  }
-  pendingTurns.delete(id);
-  return saved;
+  const saving = (async () => {
+    let saved;
+    while (queue?.length) {
+      const data = await request(API + "/chats/" + id, queue[0]);
+      saved = data.chat;
+      queue.shift();
+      rememberChat(saved);
+    }
+    pendingTurns.delete(id);
+    return saved;
+  })().finally(() => pendingTurnSaves.delete(id));
+  pendingTurnSaves.set(id, saving);
+  return saving;
 }
 
 
 
+const navigationPanel = byId("sidebar");
+const closeNavToggle = byId("close-nav");
+const skipLink = document.querySelector(".skip-link");
+const searchOverlay = byId("search-overlay");
+const railToolsToggle = byId("open-tools");
+const railToolMenu = byId("rail-tool-menu");
+
+function positionRailTools() {
+  if (!railToolMenu.matches(":popover-open")) return;
+  const trigger = railToolsToggle.getBoundingClientRect();
+  const menu = railToolMenu.getBoundingClientRect();
+  const margin = 8;
+  const top = Math.max(margin, Math.min(trigger.bottom - menu.height, innerHeight - menu.height - margin));
+  const left = Math.max(margin, Math.min(trigger.right + margin, innerWidth - menu.width - margin));
+  railToolMenu.style.setProperty("--rail-menu-top", `${top}px`);
+  railToolMenu.style.setProperty("--rail-menu-left", `${left}px`);
+}
+
+function closeRailTools(restoreFocus = false) {
+  if (!railToolMenu.matches(":popover-open")) return;
+  railToolMenu.hidePopover();
+  railToolsToggle.setAttribute("aria-expanded", "false");
+  if (restoreFocus) railToolsToggle.focus({ preventScroll: true });
+}
+
+railToolMenu.addEventListener("toggle", () => {
+  railToolsToggle.setAttribute("aria-expanded", String(railToolMenu.matches(":popover-open")));
+  positionRailTools();
+});
+railToolMenu.addEventListener("click", (event) => {
+  if (event.target.closest(".rail-menu-item:not(:disabled)")) closeRailTools(true);
+}, { capture: true });
+window.addEventListener("resize", positionRailTools);
+toolRail.addEventListener("scroll", positionRailTools);
+
 function renderNavigation() {
+  const drawerOpen = mobileLayout.matches && shell.classList.contains("nav-open");
+  const searchOpen = !searchOverlay.hidden;
   shell.classList.toggle("nav-collapsed", sidebarCollapsed);
-  const expanded = mobileLayout.matches ? shell.classList.contains("nav-open") : !sidebarCollapsed;
-  byId("sidebar").inert = !expanded;
+  shell.inert = searchOpen;
+  const expanded = mobileLayout.matches ? drawerOpen : !sidebarCollapsed;
+  navigationPanel.inert = !expanded;
+  byId("workspace").inert = drawerOpen;
+  toolRail.inert = drawerOpen;
+  skipLink.inert = drawerOpen || searchOpen;
+  if (drawerOpen && !searchOpen) {
+    navigationPanel.setAttribute("role", "dialog");
+    navigationPanel.setAttribute("aria-modal", "true");
+  } else {
+    navigationPanel.removeAttribute("role");
+    navigationPanel.removeAttribute("aria-modal");
+  }
   const label = expanded ? "收起项目与聊天" : "展开项目与聊天";
   navToggle.setAttribute("aria-expanded", String(expanded));
   navToggle.setAttribute("aria-label", label);
-  navToggle.title = label;
+  navToggle.nextElementSibling.textContent = label;
 }
 
 function toggleNavigation() {
+  closeRailTools();
   if (!mobileLayout.matches) {
+    if (sidebarMenu) closeSidebarMenu();
     shell.classList.add("nav-animated");
     sidebarCollapsed = !sidebarCollapsed;
     renderNavigation();
@@ -878,23 +976,29 @@ function toggleNavigation() {
     return;
   }
   shell.classList.add("nav-open");
-  byId("sidebar").setAttribute("role", "dialog");
-  byId("sidebar").setAttribute("aria-modal", "true");
-  byId("workspace").inert = true;
-  toolRail.inert = true;
   renderNavigation();
-  byId("close-nav").focus();
+  closeNavToggle.focus({ preventScroll: true });
 }
 
 function closeNavigation(restoreFocus = true) {
   if (!shell.classList.contains("nav-open")) return;
+  closeSidebarMenu();
   shell.classList.remove("nav-open");
-  byId("sidebar").removeAttribute("role");
-  byId("sidebar").removeAttribute("aria-modal");
-  byId("workspace").inert = false;
-  toolRail.inert = false;
   renderNavigation();
-  if (restoreFocus && mobileLayout.matches) navToggle.focus();
+  if (restoreFocus && mobileLayout.matches) navToggle.focus({ preventScroll: true });
+}
+
+function keepModalFocus(event, panel) {
+  const controls = [...panel.querySelectorAll("button:not(:disabled), a[href], input:not(:disabled), summary")]
+    .filter((control) => control.tabIndex >= 0 && control.getClientRects().length);
+  const first = controls[0];
+  const last = controls.at(-1);
+  if (!(first && last)) return;
+  if (!panel.contains(document.activeElement)
+      || document.activeElement === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
 }
 
 function showEditor(kind, record) {
@@ -991,6 +1095,9 @@ byId("chat-actions").addEventListener("click", () => {
 });
 byId("editor-cancel").addEventListener("click", () => byId("editor-dialog").close());
 byId("show-files").addEventListener("click", () => openFiles());
+byId("export-workspace").addEventListener("click", (event) => {
+  if (event.currentTarget.getAttribute("aria-disabled") === "true") event.preventDefault();
+});
 byId("files-close").addEventListener("click", () => byId("files-dialog").close());
 byId("files-dialog").addEventListener("close", () => {
   fileDialogProject = null;
@@ -999,7 +1106,7 @@ byId("files-dialog").addEventListener("close", () => {
 byId("attach-file").addEventListener("click", () => chooseFiles("chat"));
 byId("file-manager-upload").addEventListener("click", () => chooseFiles("project"));
 navToggle.addEventListener("click", toggleNavigation);
-byId("close-nav").addEventListener("click", () => closeNavigation());
+closeNavToggle.addEventListener("click", () => closeNavigation());
 byId("nav-backdrop").addEventListener("click", () => closeNavigation());
 byId("reload-cases").addEventListener("click", initialize);
 function closeToolbarPopup(popup) {
@@ -1013,17 +1120,34 @@ document.addEventListener("click", (event) => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  const openPopup = toolbarPopups.find((popup) => popup.open);
-  if (openPopup) closeToolbarPopup(openPopup);
-  closeNavigation();
+  if (event.defaultPrevented || !searchOverlay.hidden || event.target.closest?.("dialog[open]")) return;
+  const drawerOpen = shell.classList.contains("nav-open");
+  if (event.key === "Escape") {
+    if (railToolMenu.matches(":popover-open")) {
+      event.preventDefault();
+      closeRailTools(true);
+      return;
+    }
+    const openPopup = toolbarPopups.find((popup) => popup.open);
+    if (openPopup) closeToolbarPopup(openPopup);
+    if (drawerOpen) closeNavigation();
+    return;
+  }
+  if (event.key === "Tab" && drawerOpen && !sidebarMenu) keepModalFocus(event, navigationPanel);
 });
 mobileLayout.addEventListener("change", () => {
-  if (!mobileLayout.matches) closeNavigation(false);
+  const focused = sidebarMenu?.contains(document.activeElement) ? sidebarMenuAnchor : document.activeElement;
+  const focusWasInPanel = navigationPanel.contains(focused);
+  closeSidebarMenu();
+  shell.classList.remove("nav-animated", "nav-open");
   renderNavigation();
+  if (focusWasInPanel && (navigationPanel.inert || focused === closeNavToggle)) {
+    navToggle.focus({ preventScroll: true });
+  } else if (focusWasInPanel && document.activeElement !== focused) {
+    focused.focus({ preventScroll: true });
+  }
 });
 
-const searchOverlay = byId("search-overlay");
 const searchClose = byId("close-search");
 const searchTabs = byId("search-tabs");
 const searchEmpty = byId("search-empty");
@@ -1064,6 +1188,7 @@ let searchRevision = 0;
 let searchFilter = "all";
 let searchQuery = "";
 let searchCounts = { actions: 0, chats: 0, files: 0, text: 0 };
+let searchReturnFocus = null;
 
 function searchProjectName(id) {
   return projects.find((item) => item.id === id)?.name || "";
@@ -1242,9 +1367,13 @@ async function runSearch(query) {
 
 function openSearch() {
   if (!ready || busy) return;
+  closeRailTools(true);
+  closeSidebarMenu(true);
+  searchReturnFocus = document.activeElement;
   searchOverlay.hidden = false;
   document.body.classList.add("search-open");
   searchToggle.setAttribute("aria-expanded", "true");
+  renderNavigation();
   searchFilter = "all";
   chatSearch.value = "";
   chatSearch.disabled = false;
@@ -1258,9 +1387,17 @@ function closeSearch() {
   searchOverlay.hidden = true;
   document.body.classList.remove("search-open");
   searchToggle.setAttribute("aria-expanded", "false");
+  renderNavigation();
   chatSearch.value = "";
   searchQuery = "";
-  searchToggle.focus();
+  const target = searchReturnFocus;
+  searchReturnFocus = null;
+  if (target && target !== document.body && target.isConnected && !target.closest("[inert]")
+      && !target.matches(":disabled") && target.getClientRects().length) {
+    target.focus({ preventScroll: true });
+  } else {
+    (navigationPanel.inert ? navToggle : searchToggle).focus({ preventScroll: true });
+  }
 }
 
 function toggleSearch() {
@@ -1293,6 +1430,7 @@ searchTabs.addEventListener("click", (event) => {
   if (tab) setSearchFilter(tab.dataset.filter);
 });
 document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.target.closest?.("dialog[open]")) return;
   const mod = event.ctrlKey || event.metaKey;
   if (mod && event.key.toLowerCase() === "k") {
     event.preventDefault();
@@ -1301,6 +1439,10 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (searchOverlay.hidden) return;
+  if (event.key === "Tab") {
+    keepModalFocus(event, searchOverlay);
+    return;
+  }
   if (event.key === "Escape") {
     event.preventDefault();
     closeSearch();
@@ -1319,35 +1461,79 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-function markdownForChat(chat) {
-  const lines = ["# " + chatTitle(chat), ""];
-  const label = cases.find((item) => item.code === chat.case_code)?.label;
-  if (label) lines.push("案例：" + label, "");
-  for (const turn of chat.turns || []) {
-    lines.push("## 问：" + turn.question, "");
-    if (turn.error) lines.push("> " + turn.error, "");
-    const payload = turn.response;
-    if (payload?.answer) lines.push(payload.answer, "");
-    for (const item of payload?.results || []) {
-      if (item.method) {
-        lines.push("### " + item.method, "");
-        lines.push("- 研究场景：" + (item.scenario || ""));
-        for (const [name, key] of METHOD_FIELDS) lines.push("- " + name + "：" + (item[key] || ""));
-        lines.push("");
-      } else {
-        lines.push("### " + item.source + " → " + item.target, "");
-        if (item.explanation) lines.push(item.explanation, "");
+function markdownForTurn(turn, level = "##") {
+  const lines = [level + " 研究问题", "", turn.question, ""];
+  if (turn.error) lines.push("> " + turn.error, "");
+  const payload = turn.response;
+  if (!payload) return lines.join("\n").trim();
+  const overview = localReplyOverview(payload);
+  if (payload.answer || overview) lines.push(level + "# 回答", "", payload.answer || overview, "");
+  if (payload.notice) lines.push(payload.notice, "");
+  const period = literaturePeriod(payload);
+  if (period) lines.push("公开文献发表年份 " + period, "");
+  const results = (payload.results || []).slice(overview ? 1 : 0);
+  const detailLevel = level + (overview ? "##" : "#");
+  if (overview && results.length) {
+    lines.push(level + "# " + (payload.mode === "concept" ? "其他概念关系" : "其他方法的完整条目"), "");
+  }
+  for (const item of results) {
+    if (item.method) {
+      lines.push(detailLevel + " " + item.method, "");
+      if (item.scenario) lines.push("- 研究场景：" + item.scenario);
+      for (const [name, key] of METHOD_FIELDS) {
+        if (item[key]) lines.push("- " + name + "：" + item[key]);
       }
-    }
-    if (payload?.references?.length) {
-      lines.push("参考依据：", "");
-      for (const item of payload.references) {
-        lines.push("- [" + item.entry_id + "] " + item.text.replace(/\s+/g, " "));
-      }
+      if (item.entry_id) lines.push("- 证据编号 " + item.entry_id);
       lines.push("");
+    } else {
+      lines.push(detailLevel + " " + item.source + " → " + item.target, "");
+      if (item.explanation) lines.push(item.explanation, "");
     }
   }
-  return lines.join("\n").trim() + "\n";
+  if (payload.references?.length) {
+    lines.push(level + "# 知识库证据", "");
+    for (const item of payload.references) {
+      const { papers, unassigned } = referenceDetails(item);
+      lines.push("- [" + item.entry_id + "]");
+      for (const paper of papers) {
+        lines.push("  - " + [paper.title, paper.details.replace(/\s+/g, " "),
+          ...paper.urls.map((url) => `<${url.href}>`)].filter(Boolean).join(" · "));
+      }
+      if (unassigned.length) lines.push("  - " + unassigned.map((url) => `<${url.href}>`).join(" · "));
+    }
+    lines.push("");
+  }
+  const evidenceLabel = payload.kind === "library" ? "已采集文献摘要" : "外部公开文献（待核对）";
+  for (const [label, list] of [[evidenceLabel, payload.external_sources], ["相关采集文献", payload.published_sources]]) {
+    if (!list?.length) continue;
+    lines.push(level + "# " + label, "");
+    for (const source of list) {
+      const url = referenceUrl(source.url);
+      const id = source.id && /^(?:EXT|LIB)-\d+$/.test(source.id) ? `[${source.id}] ` : "";
+      const listedInAnswer = id && payload.list_only && payload.answer && list === payload.external_sources;
+      lines.push("- " + id + [listedInAnswer ? "" : source.title, source.authors,
+        listedInAnswer ? "" : source.year, source.venue,
+        source.doi, url ? `<${url.href}>` : ""].filter(Boolean).join(" · "));
+    }
+    lines.push("");
+  }
+  if (payload.verification?.status === "checked" && payload.verification.claims?.length) {
+    lines.push(level + "# 结论对应的证据片段", "");
+    for (const item of payload.verification.claims) lines.push(`- [${item.source}] ${item.claim}\n  > ${item.quote}`);
+    lines.push("");
+  }
+  if (payload.local_sources?.length) {
+    lines.push(level + "# 文件摘录", "");
+    for (const source of payload.local_sources) {
+      lines.push("- " + (source.citation_id ? `[${source.citation_id}] ` : "") + source.name);
+      for (const line of source.excerpt.split(/\r?\n/)) lines.push("  > " + line);
+    }
+  }
+  return lines.join("\n").trim();
+}
+
+function markdownForChat(chat) {
+  return ["# " + chatTitle(chat), ...(chat.turns || []).map((turn) => markdownForTurn(turn))].join("\n\n") + "\n";
 }
 
 function exportChatMarkdown() {
@@ -1460,7 +1646,10 @@ function renderProjectDashboard(project, { candidates = [], literature = {}, cov
 
   const coverageNode = byId("project-coverage");
   if (coverage.length) {
-    renderCoverage(coverageNode, projectCases, coverage);
+    renderCoverage(coverageNode, projectCases, coverage, (item, task) => {
+      byId("project-dialog").close();
+      openKnowledge({ caseCode: item.code, taskKey: task.key });
+    });
   } else {
     coverageNode.replaceChildren(element("p", "file-empty",
       projectCases.length ? "正在统计覆盖情况…" : "项目还没有涉及案例"));
