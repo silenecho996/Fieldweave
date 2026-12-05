@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from context import KNOWLEDGE_DB
 
 import app
+from knowledge import CASE_PRESETS
 from model_providers import Profile
 from search import load_entries
 
@@ -73,6 +74,47 @@ class ResearchQualityTests(unittest.TestCase):
                 results = self.ask(question, case=case)["alignment_detail"]
                 self.assertEqual(tuple(row["task"] for row in results["rows"]), tasks)
                 self.assertTrue(results["boundary"])
+
+    def test_default_examples_answer_the_requested_task_with_resolvable_citations(self):
+        for case, method_id in (("MED", "MED-01"), ("EPI", "EPI-07"), ("FIN", "FIN-01")):
+            for mode in ("method", "concept"):
+                with self.subTest(case=case, mode=mode):
+                    response = self.ask(CASE_PRESETS[case][mode], case=case)
+                    self.assertEqual(response["context"]["route"], "knowledge")
+                    self.assertEqual(response["retrieval_case"], case)
+                    self.assertEqual(response["mode"], mode)
+                    self.assertFalse(response["notice"])
+                    references = {item["entry_id"] for item in response["references"]}
+                    if mode == "method":
+                        first = response["results"][0]
+                        self.assertEqual(first["entry_id"], method_id)
+                        self.assertIn(method_id, references)
+                        self.assertTrue(first["definition"])
+                        self.assertGreaterEqual(len(first["first_steps"]), 2)
+                    else:
+                        detail = response["alignment_detail"]
+                        self.assertGreaterEqual(len(detail["rows"]), 2)
+                        self.assertTrue(detail["example"])
+                        for row in detail["rows"]:
+                            self.assertLessEqual(set(row["entry_ids"]), references)
+
+    def test_default_examples_explain_measurement_and_validation_boundaries(self):
+        imaging = self.ask(CASE_PRESETS["MED"]["concept"])["alignment_detail"]
+        self.assertIn("行像素间距和列像素间距", imaging["example"])
+
+        forecast = self.ask(CASE_PRESETS["EPI"]["concept"], case="EPI")["alignment_detail"]
+        self.assertIn("传播间隔分布", forecast["boundary"])
+        self.assertIn("周度数据", forecast["boundary"])
+
+        screening = self.ask(CASE_PRESETS["FIN"]["concept"], case="FIN")["alignment_detail"]
+        self.assertIn("前 16 笔", screening["example"])
+        self.assertIn("随机抽查 4 笔", screening["example"])
+
+        risk = self.ask(CASE_PRESETS["FIN"]["method"], case="FIN")["results"][0]
+        steps = " ".join(risk["first_steps"])
+        self.assertIn("观察期完整", steps)
+        self.assertIn("按申请时间划分", steps)
+        self.assertIn("已获批借款人", steps)
 
     def test_conceptual_relationship_returns_an_explanation_without_paper_search(self):
         profile = SimpleNamespace(provider="deepseek")
