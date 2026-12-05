@@ -801,7 +801,12 @@ function updatePane() {
 
 function renderTranscript() {
   editingIndex = null;
-  transcript.replaceChildren(...active.turns.map((turn, index) => turnView(turn, index).node));
+  const generation = inFlightTurns.get(active.id);
+  transcript.replaceChildren(...active.turns.map((turn, index) => {
+    const view = turnView(turn, index);
+    if (generation?.turn === turn) generation.view = view;
+    return view.node;
+  }));
   updatePane();
   scrollToTurn(transcript.lastElementChild);
 }
@@ -830,11 +835,22 @@ async function openConversation(id) {
   note();
   setBusy(true);
   try {
+    const generationAtOpen = inFlightTurns.get(id);
     let { chat } = await request(API + "/chats/" + id);
+    const inFlight = inFlightTurns.get(id);
+    const generation = inFlight || generationAtOpen;
+    // The server snapshot can predate a save that finished while this request was in flight.
+    if (generation && chat.turns.length === generation.index) {
+      if (generation.saved) chat = generation.saved;
+      else if (inFlight) {
+        chat.turns.push(generation.turn);
+        if (chat.title === "新对话") chat.title = generation.title;
+      }
+    }
     const unsaved = pendingTurns.get(id);
-    if (unsaved?.length) {
+    if (!inFlight && unsaved?.length) {
       try {
-        chat = await savePendingTurns(id);
+        chat = await savePendingTurns(id) || chat;
       } catch {
         chat.turns.push(...pendingTurns.get(id).map((item) => item.turn));
         note("有回答还未写入本地记录，请保持网页打开后重试");

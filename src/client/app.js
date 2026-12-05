@@ -29,6 +29,7 @@ const MODES = {
 const METHOD_FIELDS = [["推荐理由", "rationale"], ["适用条件", "conditions"], ["局限", "limitations"]];
 const drafts = new Map();
 const pendingTurns = new Map();
+const inFlightTurns = new Map();
 let verifiedPaperIds = new Map();
 let active = newConversation();
 let sidebarCollapsed = Boolean(readTab(TAB_STATE)?.sidebarCollapsed);
@@ -192,9 +193,10 @@ function updateControls() {
     node.disabled = busy;
   }
   question.readOnly = busy;
-  const sendLabel = loading ? "正在查询" : "发送";
+  const showingProgress = inFlightTurns.has(active.id) || (loading && !active.id && busy);
+  const sendLabel = showingProgress ? "正在查询" : "发送";
   submit.setAttribute("aria-label", sendLabel);
-  submit.setAttribute("aria-busy", String(loading));
+  submit.setAttribute("aria-busy", String(showingProgress));
   submit.title = sendLabel;
   byId("model-heading").setAttribute("aria-disabled", String(!ready || busy));
   byId("quick-model").disabled = !currentModelSettings || modelPending || busy;

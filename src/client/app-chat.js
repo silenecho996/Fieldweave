@@ -226,12 +226,20 @@ function mathNode(latex, display = false) {
   return node;
 }
 
+function decodeNumericEntities(text) {
+  return text.replace(/&#(?:x([\da-f]{1,6})|(\d{1,7}));/gi, (entity, hex, decimal) => {
+    const value = hex ? Number.parseInt(hex, 16) : Number(decimal);
+    if (value < 0x20 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return entity;
+    return String.fromCodePoint(value);
+  });
+}
+
 function appendInline(target, line, allowed, index) {
   line = normalizeCitations(line);
   const markers = /\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|\\\((.+?)\\\)|\\\[(.+?)\\\]|\$([^$\n]+)\$|\[([A-Z][A-Z0-9_-]{1,30}-\d+)\]/g;
   let offset = 0;
   for (const token of line.matchAll(markers)) {
-    target.append(line.slice(offset, token.index));
+    target.append(decodeNumericEntities(line.slice(offset, token.index)));
     if (token[1]) {
       const strong = element("strong");
       appendInline(strong, token[1], allowed, index);
@@ -245,7 +253,7 @@ function appendInline(target, line, allowed, index) {
     }
     offset = token.index + token[0].length;
   }
-  target.append(line.slice(offset));
+  target.append(decodeNumericEntities(line.slice(offset)));
 }
 
 function tableCells(line) {
@@ -644,6 +652,17 @@ function greetingReply(turn) {
   };
 }
 
+function distinctClaimProofs(claims, refs) {
+  const seen = new Set();
+  return (claims || []).filter((item) => {
+    if (!item?.claim?.trim() || !item.quote?.trim() || !refs.has(item.source)) return false;
+    const key = item.source + "\n" + item.quote.replace(/\s+/g, " ").trim();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function renderReply(turn, index, view) {
   const { heading, body, reply } = view;
   body.replaceChildren();
@@ -706,8 +725,8 @@ function renderReply(turn, index, view) {
     label.append(element("strong", "", "条件式建议"));
     body.append(label, modelBlock(payload.guidance, new Map(), index));
   }
-  const checkedClaims = payload.verification?.claims || payload.verification?.partial_claims;
-  if (checkedClaims?.length) {
+  const checkedClaims = distinctClaimProofs(payload.verification?.claims || payload.verification?.partial_claims, refs);
+  if (checkedClaims.length) {
     const proofs = element("details", "local-sources");
     proofs.append(element("summary", "", "结论对应的证据片段"));
     for (const item of checkedClaims) {
@@ -918,19 +937,22 @@ function replyActions(turn, payload, index) {
 
 async function rewindAndAsk(index, text, caseCode) {
   if (!ready || busy || loading || !active.id) return false;
+  const id = active.id;
+  const title = active.title;
   const fileId = active.turns[index]?.response?.local_sources?.find((item) => item.citation_id)?.id || "";
-  if (pendingTurns.get(active.id)?.length) {
-    try {
-      active = await savePendingTurns(active.id);
-    } catch {
-      note("有回答还未写入本地记录，请稍后重试");
-      return false;
-    }
-  }
   setBusy(true);
   let prepared = false;
   try {
-    const { chat } = await request(`${API}/chats/${active.id}/truncate`, { keep: index });
+    if (pendingTurns.get(id)?.length) {
+      try {
+        active = await savePendingTurns(id);
+      } catch {
+        note("有回答还未写入本地记录，请稍后重试");
+        return false;
+      }
+    }
+    const { chat } = await request(`${API}/chats/${id}/truncate`, { keep: index });
+    if (chat.title === "新对话") chat.title = title;
     active = chat;
     rememberChat(chat);
     renderTranscript();
@@ -1135,8 +1157,8 @@ async function askQuestion(text, caseCode = active.case_code, { clearInput = tru
   if (document.activeElement === submit) question.focus({ preventScroll: true });
   loading = true;
   updateControls();
+  let id = active.id;
   try {
-    let id = active.id;
     if (!id) {
       setBusy(true);
       try {
@@ -1152,10 +1174,12 @@ async function askQuestion(text, caseCode = active.case_code, { clearInput = tru
       byId("answer-file").value = "";
       updateFileAnswerHint();
     }
-    const view = turnView(turn, index);
-    transcript.append(view.node);
+    const generation = { turn, index, title: active.title, view: turnView(turn, index) };
+    inFlightTurns.set(id, generation);
+    transcript.append(generation.view.node);
+    updateControls();
     updatePane();
-    scrollToTurn(view.node);
+    scrollToTurn(generation.view.node);
     announce("正在查找可用资料");
 
     const controller = new AbortController();
@@ -1171,10 +1195,11 @@ async function askQuestion(text, caseCode = active.case_code, { clearInput = tru
     } finally {
       clearTimeout(timeout);
     }
+    const view = generation.view;
     const visible = active.id === id && view.node.isConnected;
     const following = visible && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 32;
-    renderReply(turn, index, view);
     if (visible) {
+      renderReply(turn, index, view);
       if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
         view.body.classList.add("reply-arrived");
         view.body.addEventListener("animationend", () => view.body.classList.remove("reply-arrived"), { once: true });
@@ -1191,10 +1216,14 @@ async function askQuestion(text, caseCode = active.case_code, { clearInput = tru
     pendingTurns.set(id, queue);
     try {
       const saved = await savePendingTurns(id);
-      if (active.id === id && saved) {
+      generation.saved = saved;
+      if (saved && active.id === id) {
+        const showingTurn = active.turns[index] === turn;
         active = saved;
-        if (!view.node.isConnected) renderTranscript();
+        if (!showingTurn) renderTranscript();
         paintWorkspace();
+      } else if (saved) {
+        renderSidebar();
       }
     } catch {
       if (active.id === id) note("这条回答暂未保存，重新打开这条对话时会尝试保存");
@@ -1203,6 +1232,7 @@ async function askQuestion(text, caseCode = active.case_code, { clearInput = tru
   } catch (error) {
     note(error.message);
   } finally {
+    inFlightTurns.delete(id);
     loading = false;
     updateControls();
   }

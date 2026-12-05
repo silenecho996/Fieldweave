@@ -9,6 +9,7 @@ import app
 from external_search import search_external_literature
 import model_providers
 from search import load_entries
+from study_constraints import answer_respects_geometry
 
 
 class StudyConstraintTests(unittest.TestCase):
@@ -124,7 +125,7 @@ class StudyConstraintTests(unittest.TestCase):
         self.assertIn("排名靠前的 12 个", reply["answer"])
         self.assertIn("随机抽查 4 个，共 16 个", reply["answer"])
         self.assertIn("确认的异常数除以未入选层实际抽查的数量", reply["answer"])
-        self.assertIn("没有覆盖的分层无法", reply["answer"])
+        self.assertIn("未覆盖的分层无法", reply["answer"])
         reviewer.assert_not_called()
 
     def test_public_data_search_prefers_evidence_and_uses_dataset_query(self):
@@ -170,7 +171,7 @@ class StudyConstraintTests(unittest.TestCase):
                 lookup = Mock()
                 reply = self.ask(question, external_fetcher=lookup, library_fetcher=lookup, related_fetcher=lookup)
                 self.assertIn(marker, reply["answer"])
-                self.assertIn("真实事件是否发生", reply["answer"])
+                self.assertNotIn("零次识别表示", reply["answer"])
                 self.assertFalse(reply["references"])
                 lookup.assert_not_called()
 
@@ -183,6 +184,153 @@ class StudyConstraintTests(unittest.TestCase):
         self.assertIn("每天合计最多 24 张", reply["answer"])
         self.assertIn("各自按规则生成名单", reply["answer"])
         lookup.assert_not_called()
+
+    def test_aggregate_policy_effect_ignores_catalog_and_does_not_use_participation_template(self):
+        for question in (
+            "学校想知道延长图书馆开放时间有没有增加到馆次数。请区分预测下周到馆量和评估政策效果，只有前后各四周的每天进馆总次数。",
+            "社区降低停车收费是否减少临停总量？只有调整前后按天汇总的数据，预测接下来一周和评估这次调整分别怎么理解？",
+        ):
+            with self.subTest(question=question):
+                lookup = Mock()
+                result = self.ask(question, external_fetcher=lookup, related_fetcher=lookup, library_fetcher=lookup)
+                self.assertEqual(result["context"]["study_focus"], "policy_effect")
+                self.assertIn("同期事件", result["answer"])
+                self.assertIn("预测未来观测值", result["answer"])
+                self.assertNotIn("出勤", result["answer"])
+                self.assertFalse(result["references"])
+                lookup.assert_not_called()
+
+    def test_bad_area_guidance_is_replaced_even_if_model_reviewer_accepts_it(self):
+        profile = SimpleNamespace(provider="deepseek")
+        reviewer = Mock(return_value=True)
+        question = "CT 中要分别判断哪张切片可疑、标明大致位置、计算区域面积。逐项写出输出和所需标注。"
+        invalid = "单层面积要用 PixelSpacing 或重建层厚。先把掩膜与原始切片对齐。"
+        self.assertFalse(answer_respects_geometry(question, invalid))
+        with patch.object(app, "generate", return_value=(invalid, "")):
+            response = self.ask(question, profile=profile, guidance_verifier=reviewer)
+        reviewer.assert_not_called()
+        self.assertIn("两个面内像素间距", response["answer"])
+        self.assertNotIn("或重建层厚", response["answer"])
+
+    def test_slice_area_uses_both_stated_distances_without_generation(self):
+        question = ("工业断层切片的缺陷掩膜有 80 个像素，行像素间距是 0.4 毫米，列像素间距是 0.06 厘米。"
+                    "请计算单张切片上缺陷面积；如果只知道切片厚度，还能换算吗？")
+        with patch.object(app, "generate") as generate:
+            result = self.ask(question, profile=SimpleNamespace(provider="deepseek"))
+        generate.assert_not_called()
+        self.assertIn("19.2 平方毫米", result["answer"])
+        self.assertIn("无法换算", result["answer"])
+
+    def test_annotated_baseline_follow_up_does_not_degenerate_into_literature_listing(self):
+        for initial, follow in (
+            ("用腹部 CT 切片做肝脏二维分割。", "同一个患者有两次复查，只有部分切片有完整轮廓。原来的二维基线还保留吗？怎么划测试集？"),
+            ("用同一批材料显微图像做划痕分割。", "同一金属样品拍了两次，只有部分图像画了轮廓。原来的分割基线怎么改？怎么用未标注图像？"),
+        ):
+            with self.subTest(initial=initial):
+                recent = [{"question": initial, "response": {"kind": "general", "answer": "先做二维监督分割。",
+                           "context": {"deliverable": "validation_plan"}}}]
+                profile = SimpleNamespace(provider="deepseek")
+                lookup = Mock()
+                with patch.object(app, "generate", side_effect=app.ModelError(502, "Output unavailable")):
+                    result = self.ask(follow, profile=profile, recent=recent, external_fetcher=lookup)
+                self.assertTrue(result["context"]["follow_up"])
+                self.assertEqual(result["context"]["study_focus"], "annotation_revision")
+                self.assertIn("未标注", result["answer"])
+                self.assertIn("可靠轮廓", result["answer"])
+                lookup.assert_not_called()
+
+    def test_cross_domain_operational_screening_carries_budget_to_subgroup_follow_up(self):
+        initial = ("把运营异常筛查借到制冷柜巡检。我只有温度和振动日志，少量异常已确认，"
+                   "每周最多人工复核 20 条。请给一项可以先试的具体方法并说明怎么估计没被筛中的异常。")
+        answer = self.ask(initial)
+        self.assertIn("滚动中位数偏差", answer["answer"])
+        self.assertIn("未入选层实际抽查的数量", answer["answer"])
+        self.assertFalse(answer["references"])
+        result = self.ask("两种型号的正常温度差不少，原来的筛查怎么调整？这周复核总量不变。",
+                          recent=[{"question": initial, "response": answer}])
+        self.assertTrue(result["context"]["follow_up"])
+        self.assertEqual(result["context"]["study_focus"], "grouped_screening")
+        self.assertIn("第一组高分复核 8 条、随机抽查 2 条", result["answer"])
+        self.assertIn("第二组高分复核 7 条、随机抽查 3 条，共 20 条", result["answer"])
+
+    def test_complete_comparison_table_and_partial_table_are_distinguished(self):
+        text = "| 任务 | 输出 |\n| --- | --- |\n| A | 数值 |\n| B | 估计 |"
+        self.assertTrue(app.validation_plan_complete(text))
+        self.assertFalse(app.validation_plan_complete(text[:-1]))
+
+    def test_daily_sales_with_coincident_changes_does_not_switch_to_case_literature(self):
+        lookup = Mock()
+        reply = self.ask("校园书店换了陈列方式有没有增加销量？预测下周销量和这项效果评估有什么区别？"
+                         "只有前后各三周的每日销量，换陈列当天正好开始打折。",
+                         external_fetcher=lookup, library_fetcher=lookup, related_fetcher=lookup)
+        self.assertEqual(reply["context"]["study_focus"], "policy_effect")
+        self.assertIn("同一变化点", reply["answer"])
+        self.assertFalse(reply["references"])
+        lookup.assert_not_called()
+
+    def test_short_annotation_changes_inherit_named_method_and_angle_coverage(self):
+        initial = "我有陶瓷表面的照片和裂纹轮廓。每件拍了三个角度，做二维分割，怎么划分训练和测试、怎么验收？"
+        recent = [{"question": initial, "response": {
+            "kind": "general", "answer": "首选二维 U-Net。",
+            "context": {"deliverable": "validation_plan"}}}]
+        for question in (
+            "现在发现只有一个拍摄角度有完整轮廓，另外两个角度没标。原方法还保留吗？",
+            "现在只标了一部分。",
+        ):
+            with self.subTest(question=question):
+                lookup = Mock()
+                reply = self.ask(question, recent=recent, external_fetcher=lookup,
+                                 library_fetcher=lookup, related_fetcher=lookup)
+                self.assertTrue(reply["context"]["follow_up"])
+                self.assertEqual(reply["context"]["study_focus"], "annotation_revision")
+                self.assertIn("保留二维 U-Net", reply["answer"])
+                self.assertIn("同一对象的所有角度", reply["answer"])
+                self.assertIn("独立测试对象的这些角度补标", reply["answer"])
+                lookup.assert_not_called()
+
+    def test_screening_audit_keeps_correct_denominators_with_or_without_budget(self):
+        initial = ("我想用异常检测筛查冷柜温度日志。只有少量确认异常，其余记录没核验。"
+                   "每天最多人工复核 12 条。请给一个可试跑的方法，并说明怎样估计没被筛中的异常。")
+        profile = SimpleNamespace(provider="deepseek")
+        reviewer = Mock(return_value=True)
+        bad = "随机复核 4 条，再乘未核验记录总数得到遗漏。抽查零命中说明漏检率较低。"
+        with patch.object(app, "generate", return_value=(bad, "")):
+            reply = self.ask(initial, profile=profile, guidance_verifier=reviewer)
+        reviewer.assert_not_called()
+        self.assertNotIn(bad, reply["answer"])
+        self.assertIn("未入选层实际抽查的数量", reply["answer"])
+        self.assertIn("再乘以未入选总数", reply["answer"])
+        self.assertIn("入选池真实异常数＋估计遗漏数", reply["answer"])
+        self.assertIn("少量样本不足以判断", reply["answer"])
+        self.assertIn("按记录去重", reply["answer"])
+        follow = ("现在发现两种冷柜的正常温度范围不同，但每天总共还是只能复核 12 条。"
+                  "原来的打分和验证怎么改？请给一个具体的名额分配示例。")
+        grouped = self.ask(follow, recent=[{"question": initial, "response": reply}])
+        self.assertEqual(grouped["context"]["study_focus"], "grouped_screening")
+        self.assertIn("第一组高分复核 5 条、随机抽查 1 条", grouped["answer"])
+        self.assertIn("第二组高分复核 4 条、随机抽查 2 条，共 12 条", grouped["answer"])
+        no_budget = self.ask("温度异常筛查如何估计没被筛中的异常？记录有核验和未核验两类。")
+        self.assertIn("未入选层实际抽查的数量", no_budget["answer"])
+
+    def test_zero_hit_audit_answers_the_actual_inference_without_a_draft(self):
+        question = "仓库用规则筛查错发。从没筛中的记录里随机抽查 1 条，没有发现错发。能说明漏检率很低吗？"
+        with patch.object(app, "generate") as generate:
+            result = self.ask(question, profile=SimpleNamespace(provider="deepseek"))
+        generate.assert_not_called()
+        self.assertTrue(result["answer"].startswith("**仅凭这次零命中"))
+        self.assertIn("入选池真实异常数＋估计遗漏数", result["answer"])
+
+    def test_number_only_image_overclaim_is_not_shown(self):
+        question = "路面照片要分别判断有无、定位并量面积，需要哪些标注？只有编号没有原图怎么办？"
+        profile = SimpleNamespace(provider="deepseek")
+        with patch.object(app, "generate", return_value=("如果没有原图，此项仍可做。", "")):
+            reply = self.ask(question, profile=profile)
+        self.assertNotIn("此项仍可做", reply["answer"])
+        self.assertIn("需要原图或适用的图像特征", reply["answer"])
+
+    def test_zero_detection_is_explained_when_the_question_asks_about_it(self):
+        reply = self.ask("相机只有每小时的识别次数，某小时为零。请区分记录次数和实际个体数，零次能说明什么？")
+        self.assertIn("真实事件是否发生", reply["answer"])
 
     def test_explicit_paper_request_still_retrieves(self):
         fetcher = Mock(return_value={"sources": []})

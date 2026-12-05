@@ -36,8 +36,13 @@ from research_deliverables import (
 )
 from research_task import research_task
 from search import DEFAULT_DB, load_entries
-from study_constraints import (DATA_BOUNDARY, DESIGN_REVISION, MISSED_CASES, PREREQUISITES, budget_is_respected, prerequisite_summary,
-                               review_budget, study_fallback, study_focus)
+from study_constraints import (
+    ALLOCATION_DRAFT, DATA_BOUNDARY, DESIGN_REVISION, GROUP_SHIFT, MISSED_CASES, PARTIAL_LABEL_CHANGE,
+    PREREQUISITES, SCREENING, SEGMENTATION, SPATIAL_ANNOTATION, TWO_GROUPS, ZERO_AUDIT,
+    answer_respects_annotation_inputs, answer_respects_geometry,
+    budget_is_respected, measured_slice_area, missed_cases_guidance, prerequisite_summary, review_budget,
+    study_fallback, study_focus,
+)
 from workspace_store import MAX_CHAT_BODY, MAX_UPLOAD_BODY, WorkspaceError, WorkspaceStore, normalize_optional_id
 
 
@@ -60,8 +65,8 @@ CONCEPT_PROMPT = (
 )
 CONCEPT_ANSWER_STRUCTURE = (
     "\n沿用用户指定语言。先用直接的判断作标题，写清源领域的需求与目标领域的任务如何对应。"
-    "先解释两个概念分别指什么，再用一段说明对应的原因。以研究目标、输入、标注或输出作为对应条件。"
-    "有多个任务可以对应同一句需求时，用简洁对照表写明目标、对应任务和输出。"
+    "第一段先说清不同目标分别对应什么任务。以研究目标、输入、标注或输出作为对应条件。"
+    "有多个任务时，用简洁对照表写明目标、对应任务和输出。用户要求标签时逐项补齐，表格之后只补有新信息的条件。"
     "有现成示例时，用一小段具体例子说明怎样决定；举例需要明确是示意而非文献研究结果。"
     "最后写清在哪些条件下应该换成另一种对应关系。把引用贴在对应判断或表格行内。"
     "经工作台整理的对照与示例是解释材料。生成的对照行保留已有来源。无参考条目的通用术语留在工作台说明中，不写成实验结论。"
@@ -80,7 +85,8 @@ ANSWER_STRUCTURE = (
 )
 METHOD_ANSWER_STRUCTURE = (
     "\n对方法推荐采用以下顺序。"
-    "第一节写推荐方法的名字。用「方法简介」解释常见缩写、输入和输出。"
+    "第一节写推荐方法的名字，并用一句话结合用户数据说为什么先试它、用什么结果判断是否值得继续。"
+    "用「方法简介」解释常见缩写、输入和输出。"
     "接着用「匹配依据」把用户的目标、手里的数据和主要候选的工作机理联系起来，具体解释匹配到底在哪里。"
     "再写需要准备哪些数据、如何开始、用什么可观察的结果检查是否做对。条件明确时，可以用一个简短示意帮助理解。"
     "最后写主要局限，说明在什么条件下考虑哪个备选，以及它实际解决了什么问题。"
@@ -94,7 +100,9 @@ APPLIED_ANSWER_PROMPT = (
     "如果用户要对照多种任务，逐项写输入、输出、已有数据足以支持的部分和还需补齐的标注。"
     "把常规监督方法的要求限定在该方法，不能据此断言所有方法都需要同一种标签。"
     "如果只有正例、候选名单或部分标注，未标注项属于未知，不要当成负例。"
-    "按用户需要说明标注之间可可靠转换的方向，例如能从较细标注派生粗粒度标签时，说明转换条件。" + DATA_BOUNDARY
+    "按用户需要说明标注之间可可靠转换的方向，例如能从较细标注派生粗粒度标签时，说明转换条件。"
+    "计算单张断层切片面积用掩膜内像素数乘该切片的行、列像素间距。只问面积时省略层厚和跨层间距。"
+    "在有对应可靠标签的独立样本上计算正式性能指标，未标注对象的人工抽查另报。" + DATA_BOUNDARY
 )
 FOLLOW_UP_ANSWER_PROMPT = (
     "\n这是对上一轮的追问。开头回答本轮新增或改变的条件会怎样影响原方案。"
@@ -234,6 +242,10 @@ PARTIAL_IMAGE_LABELS = re.compile(
     r"(?:没有|未|没)标注的(?:切片|图像|像素|区域)|"
     r"\b(?:partial (?:labels|annotations)|unlabelled slices|unlabeled slices|only some slices)\b", re.I,
 )
+SEGMENTATION_METHOD = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:二维\s*|三维\s*|[23]D\s*)?(?:nnU-Net|TransUNet|UNETR|U-Net(?:\+\+)?|SegFormer|DeepLab(?:v3\+?)?|Mask R-CNN)(?![A-Za-z0-9-])",
+    re.I,
+)
 RECENT_SOURCES = re.compile(r"最新|近期|最近|新近|近年|\b(?:latest|recent|newest)\b", re.I)
 MORE_SOURCES = re.compile(r"再(?:找|搜|检索)|新(?:的)?(?:文献|论文)|更多(?:文献|论文)|补充.{0,12}(?:文献|论文)|\bmore\s+(?:papers?|studies)\b", re.I)
 PUBLICATION_DATE = re.compile(r"发表|出版|\bpublished\b", re.I)
@@ -309,7 +321,15 @@ def citations_supported(answer, hits):
 
 
 def check_generated(result, verifier, question, evidence, context):
-    if verifier is None or not result.get("answer"):
+    if not result.get("answer"):
+        return result
+    if not answer_respects_geometry(question, result["answer"]):
+        result.update(answer="", source="local", notice="面积换算未通过核对，已保留可查阅的资料。")
+        return result
+    if not answer_respects_annotation_inputs(question, result["answer"]):
+        result.update(answer="", source="local", notice="图像输入条件未通过核对，已保留可查阅的资料。")
+        return result
+    if verifier is None:
         return result
     expected = {item["id"] for item in evidence}
     if set(citation_ids(result["answer"])) - expected:
@@ -328,7 +348,7 @@ def check_generated(result, verifier, question, evidence, context):
             lines = ["**现有证据可以核对的部分**", ""]
             for item in review["partial_claims"]:
                 claim = CITATION.sub("", item["claim"]).strip(" *#-|`\t。；，")
-                if claim:
+                if claim and claim.count("|") < 2:
                     line = f"- {claim} [{item['source']}]"
                     if line not in lines:
                         lines.append(line)
@@ -939,7 +959,8 @@ def adaptive_knowledge_reply(result, question, profile, recent, evidence, retrie
         except ModelError:
             guidance = ""
     if (guidance_verifier and 12 <= len(guidance) <= 3600 and GUIDANCE_MARKER not in guidance and not citation_ids(guidance)
-            and not GUIDANCE_CLAIM.search(guidance)):
+            and not GUIDANCE_CLAIM.search(guidance) and answer_respects_geometry(question, guidance)
+            and answer_respects_annotation_inputs(question, guidance)):
         try:
             if guidance_verifier(question, guidance, history) is True:
                 result["guidance"] = guidance
@@ -980,6 +1001,21 @@ def general_answer(question, profile, recent, *, overview=False, worked_example=
     return result
 
 
+def validation_plan_complete(candidate):
+    if re.search(r"""[。！？.!?]["'）)”’*_\s]*$""", candidate.rstrip("` \n")):
+        return True
+    rows = []
+    for line in reversed(candidate.rstrip().splitlines()):
+        line = line.strip()
+        if not (line.startswith("|") and line.endswith("|")):
+            break
+        rows.append([cell.strip() for cell in line[1:-1].split("|")])
+    rows.reverse()
+    return (len(rows) >= 3 and len(rows[0]) >= 2
+            and all(len(row) == len(rows[0]) and all(row) for row in rows)
+            and all(re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1]))
+
+
 def generate_validation_plan(profile, prompt, content):
     attempts = [(profile, prompt, 45)]
     if getattr(profile, "effort", "none") != "none":
@@ -990,53 +1026,92 @@ def generate_validation_plan(profile, prompt, content):
             candidate, _ = generate(active_profile, instructions, content, timeout=timeout)
         except ModelOutputLimit:
             continue
-        if re.search(r"""[。！？.!?]["'）)”’*_`\s]*$""", candidate):
+        if validation_plan_complete(candidate):
             return candidate
     return ""
 
 
+def study_history(recent, anchor):
+    if not anchor:
+        return []
+    position = len(recent) - anchor[0]
+    related = []
+    while 0 <= position < len(recent):
+        turn = recent[position]
+        related.append(turn)
+        offset = ((turn.get("response") or {}).get("context") or {}).get("anchor_turns_back")
+        if type(offset) is not int or offset < 1:
+            break
+        position -= offset
+    return list(reversed(related))
+
+
 def validation_answer(question, profile, recent, anchor, guidance_verifier, *, focus=""):
     """Research design can use the user's facts even when publication evidence is absent."""
-    history = conversation_context(recent if anchor else ())
+    history = conversation_context(study_history(recent, anchor))
     earlier_questions = [item["提问"] for item in history]
     budget = review_budget(question, earlier_questions)
-    reserve_for_audit = bool(budget and focus in ("", "transfer") and MISSED_CASES.search(question))
+    reserve_for_audit = (focus == "grouped_screening"
+                         or focus in ("", "transfer") and bool(MISSED_CASES.search(question)))
     context_budget = budget.summary() if budget else ""
+    audit_plan = ""
     if reserve_for_audit:
-        context_budget += "\n\n**复核分配与漏检估计**　" + budget.missed_cases_example()
+        sampling = (budget.missed_cases_example(two_groups=focus == "grouped_screening"
+                                                 and bool(TWO_GROUPS.search(question)))
+                    if budget else missed_cases_guidance())
+        audit_plan = "**复核分配与漏检估计**\n\n" + sampling
+    prior_method = ""
+    if focus == "annotation_revision" and anchor:
+        previous = anchor[2]
+        method = SEGMENTATION_METHOD.search(
+            previous.get("answer", "")[:650] + "\n" + anchor[1].get("question", ""))
+        prior_method = method[0] if method else ""
     boundary = prerequisite_summary(focus, question)
     design = "study_design" if focus else "validation_plan"
     result = general_answer(question, None, ())
     result.update(context={**answer_context("general", anchor[0] if anchor else 0), "deliverable": design}, notice="")
+    if focus:
+        result["context"]["study_focus"] = focus
+    if focus == "area_measurement" and (area := measured_slice_area(question)):
+        result["answer"] = area
+        return result
+    if reserve_for_audit and ZERO_AUDIT.search(question) and re.search(r"漏检率|召回率", question):
+        result["answer"] = ("**仅凭这次零命中的抽查，无法判断漏检率高低。** "
+                            "先报告抽查数量及零命中，再检查两边真实异常数是否有足够的核验依据。\n\n"
+                            + audit_plan)
+        return result
     draft = ""
     if profile:
-        content = json.dumps({"当前问题": question, "同一任务的前文": history,
+        content = json.dumps({"当前问题": question, "同一任务的前文": history, "上一轮首选方法": prior_method,
                               "必须遵循的数据边界": boundary, "整体复核预算": context_budget}, ensure_ascii=False)
         structure = APPLIED_DESIGN_PROMPT + PREREQUISITES[focus] if focus else VALIDATION_PLAN_PROMPT
         prompt = structure + DATA_BOUNDARY + (
             "如果问题是接续上一轮，延用上一轮给出的预算、日期、模型和研究目标。"
             "即使上一轮没有可用回答，也可直接使用用户明确提供的信息。"
-            "按用户指定的分组各回答怎么验证、怎么汇报。"
+            "第一段先交付关键结论。对齐问题逐项对应目标和输出。推荐题先给具体首选及其匹配理由，再写如何验证。"
             "不要把论文、统计显著性或查阅文献设成提供一个设计所需的前置条件。"
             "不要在方案里引用文献、编造结果、把缺失信息假定为事实。"
             "给出两到四个短条，优先应答题中明确要求的项目。不要复述回答规则，不附重复总结。"
-            "每项用完整句子收尾，建议正文在 300 到 700 字内。"
+            "没有额外格式要求时，正文尽量控制在 250 到 500 字。每项写完再收尾。"
+            "只解释题目涉及的输入。用户没有提到只有编号、缺图或缺测时，不添加这些假设。"
         )
         if budget:
             prompt += ("预算是全部组共享的总上限。固定阈值与固定取前K是不同规则；若同时使用，应说明超过总名额时的处理。"
                        "比较新旧方案时，同一独立候选池分别排序，不能共用一份入选名单。"
                        "各方案再分别在自己的名单里按组统计。需要新增人工标签时，预先为公平比较分配总预算。")
         if reserve_for_audit:
-            prompt += ("高分复核和未入选抽查共用名额。系统会附上预算分配和漏检公式，"
-                       "正文避免另给具体人数或条数，也不要提出用全部名额取前K。"
-                       "说清如何打分、确认真值，以及如何确保抽查能覆盖不同分组。")
+            prompt += ("只写适用的首选方法、如何打分、如何确认真值和做独立对照。"
+                       "复核名额的安排、抽查与漏检计算由系统另行生成；从第一句到结尾都省略这些内容。")
         try:
             candidate = generate_validation_plan(profile, prompt, content)
             if (12 <= len(candidate) <= (2000 if focus else 1300) and GUIDANCE_MARKER not in candidate
                     and candidate.count("[") == candidate.count("]") and candidate.count("```") % 2 == 0
                     and not citation_ids(candidate) and not GUIDANCE_CLAIM.search(candidate)
+                    and answer_respects_geometry(question, candidate)
+                    and answer_respects_annotation_inputs(question, candidate)
+                    and not (reserve_for_audit and ALLOCATION_DRAFT.search(candidate))
                     and budget_is_respected(candidate, budget, reserve_for_audit=reserve_for_audit)):
-                review_text = "\n\n".join(filter(None, (boundary, candidate, context_budget)))
+                review_text = "\n\n".join(filter(None, (candidate, context_budget, audit_plan)))
                 if not guidance_verifier or guidance_verifier(question, review_text, history) is True:
                     draft = review_text
         except (ModelError, ValueError, TypeError, RecursionError):
@@ -1044,10 +1119,11 @@ def validation_answer(question, profile, recent, anchor, guidance_verifier, *, f
     if draft:
         result.update(answer=draft, source=profile.provider)
     else:
-        fallback = study_fallback(focus, question) if focus else validation_fallback(question, earlier_questions)
+        fallback = (study_fallback(focus, question, prior_method=prior_method) if focus
+                    else validation_fallback(question, earlier_questions))
         if budget and focus == "transfer" and not reserve_for_audit:
             fallback += "\n\n" + budget.sampling_example()
-        text = "\n\n".join(filter(None, (boundary, fallback, context_budget if focus or reserve_for_audit else "")))
+        text = "\n\n".join(filter(None, (fallback, boundary, context_budget if focus or reserve_for_audit else "", audit_plan)))
         result.update(answer=text,
                       notice="这是基于你提供条件的起步方案，可按实际数据和评估目标调整。")
     if budget and anchor and DESIGN_REVISION.search(question):
@@ -1320,7 +1396,12 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
     paper_list = asks_for_papers and not (paper_details or PAPER_SYNTHESIS.search(source_text))
     public_request = public_request or asks_for_papers
     evidence_required = bool(public_request or citation_ids(source_text) or EXPLICIT_SOURCE_REQUIREMENT.search(source_text))
-    worked_example = bool(automatic and not wants_sources and WORKED_EXAMPLE.search(question)
+    linked_questions = [turn["question"] for turn in study_history(recent, anchor)]
+    screening_revision = (anchor and (GROUP_SHIFT.search(question) or TWO_GROUPS.search(question))
+                          and DESIGN_REVISION.search(question)
+                          and any(SCREENING.search(text) for text in linked_questions)
+                          and review_budget(question, linked_questions))
+    worked_example = bool(automatic and not wants_sources and not screening_revision and WORKED_EXAMPLE.search(question)
                           and VALIDATION_PURPOSE.search(question))
     if worked_example:
         result = general_answer(question, profile, recent, worked_example=True)
@@ -1328,13 +1409,25 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
         return result
     if (automatic and not evidence_required and not answering_directly and not research_task(question)
             and not EMPIRICAL_COMPARISON.search(question)):
-        # A stated data boundary takes priority over a coincidental catalog keyword match.
         focus = study_focus(question)
+        prior_question = anchor[1]["question"] if anchor else ""
+        prior_deliverable = (previous.get("context") or {}).get("deliverable")
+        if (not focus or focus == "annotation") and (PARTIAL_IMAGE_LABELS.search(question)
+                                                       or PARTIAL_LABEL_CHANGE.search(question)):
+            if (not previous.get("results") and SPATIAL_ANNOTATION.search(question + "\n" + prior_question)
+                    and SEGMENTATION.search(question + "\n" + prior_question)
+                    and (prior_deliverable in {"study_design", "validation_plan", "method_design"}
+                         or re.search(r"训练.{0,10}测试|训练和测试|划测试集|\btrain.{0,12}test\b", question, re.I))):
+                focus = "annotation_revision"
         if focus == "annotation" and previous.get("results") and PARTIAL_IMAGE_LABELS.search(question):
             # A narrow follow-up on a named method retains its existing evidence and method focus.
             focus = ""
-        revising_design = ((previous.get("context") or {}).get("deliverable") in {"study_design", "validation_plan"}
+        revising_design = (prior_deliverable in {"study_design", "validation_plan", "method_design"}
                             and DESIGN_REVISION.search(question))
+        if screening_revision and focus in ("", "transfer"):
+            focus = "grouped_screening"
+        if not focus and SCREENING.search(question) and MISSED_CASES.search(question):
+            focus = "transfer"
         if focus or VALIDATION_PLAN.search(question) or revising_design:
             return validation_answer(question, profile, recent, anchor, guidance_verifier, focus=focus)
     if automatic:
@@ -1558,7 +1651,7 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
     }
     if detail:
         result["alignment_detail"] = detail
-    if hits and related_fetcher is not None:
+    if hits and related_fetcher is not None and (wants_sources or task or not automatic or (scope and scope.focus_ids)):
         labels = " ".join(entry["method"] + " " + entry["concept"] for entry in hits[:3])
         supplementary_query = f"{retrieval_query}\n{labels}" if scope and scope.turns_back else retrieval_query
         result.update(related_fetcher(case_code, supplementary_query))

@@ -10,6 +10,7 @@ from search import (
     ascii_phrase_pattern, entry_ids_in, exact_source_entries, matched_concepts,
     normalize_search_text, phrase_matches, ranked_entries, search,
 )
+from study_constraints import PARTIAL_LABEL_CHANGE, SEGMENTATION, SPATIAL_ANNOTATION
 
 
 CONFIG_PATH = Path(__file__).resolve().with_name("knowledge_config.json")
@@ -307,8 +308,8 @@ CONTEXT_REFERENCE = re.compile(
     r"这(?:是|指)什么(?:意思)?[吗呢？?。!]*$))|"
     r"\b(?:what|how) about (?:it|them|that|this)\b|\b(?:how|why) (?:does|did|is) (?:it|that|this)\b|"
     r"\b(?:this|that|the previous|the other) (?:method|model|paper|approach)\b|"
-    r"(?:^|[，,；;。？！?!])\s*(?:那\s*)?(?:你)?(?:刚才|前面|上一轮|原来|之前)(?:提到|推荐|给出)?的"
-    r"(?:(?:验证|评估|抽样|回测|训练|测试|标注|分析)\s*)?(?:建议|方案|方法|回答|做法)|"
+    r"(?:^|[，,；;。？！?!])\s*(?:那\s*)?(?:你)?(?:(?:刚才|前面|上一轮|原来|之前)(?:提到|推荐|给出)?的|原)"
+    r"(?:(?:验证|评估|抽样|回测|训练|测试|标注|分析|二维|三维|分割)\s*)?(?:建议|方案|方法|回答|做法|基线|筛查|排序|打分|设置)|"
     r"(?:和|跟|与|比起|相比于)\s*(?:原来(?:的)?|原|上一轮(?:的)?|刚才(?:的)?)(?:方案|方法|做法|建议)(?:比|相比|比较)?", re.I,
 )
 CONSTRAINT_CHANGE = re.compile(
@@ -413,7 +414,11 @@ def prior_answer(question, recent):
             continue
         if explicit_return and not (response.get("results") or response.get("external_sources")):
             continue
-        if explicit_return or refers_to_answer(question, response):
+        earlier_question = turn.get("question", "")
+        changed_segmentation_labels = (PARTIAL_LABEL_CHANGE.search(question)
+                                       and SEGMENTATION.search(earlier_question)
+                                       and SPATIAL_ANNOTATION.search(earlier_question))
+        if explicit_return or changed_segmentation_labels or refers_to_answer(question, response):
             return offset, turn, response
         break
     return None
