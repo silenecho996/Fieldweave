@@ -3118,6 +3118,21 @@ button.file-row-main {
   background: var(--workspace);
   color: var(--ink);
 }
+.reply form.literature-topic-file {
+  margin-block: 0;
+}
+:is(.reply, .literature-detail) form.literature-topic-file :is(select, .file-action) {
+  min-height: 1.6rem;
+}
+:is(.reply, .literature-detail) form.literature-topic-file select {
+  field-sizing: content;
+  max-width: min(100%, 8rem);
+  padding: .12rem .28rem;
+  border-radius: .34rem;
+  font-size: .76rem;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+}
 .candidate-topic-filter {
   display: flex;
   align-items: center;

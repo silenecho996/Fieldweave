@@ -2120,6 +2120,12 @@ class ResearchHandler(BaseHTTPRequestHandler):
         if self.command == "POST" and path == "/api/literature/collect":
             self.send_json(library.collect(self.read_json()))
             return
+        if self.command == "POST" and path == "/api/literature/save-citation":
+            self.send_json(library.save_citation(self.read_json()))
+            return
+        if self.command == "POST" and path == "/api/literature/citation-status":
+            self.send_json(library.citation_status(self.read_json()))
+            return
         if self.command == "POST" and path == "/api/literature/expand":
             self.send_json(library.expand(self.read_json()))
             return
@@ -2135,7 +2141,7 @@ class ResearchHandler(BaseHTTPRequestHandler):
                     raise RequestError(400, "文献分页参数不正确") from error
                 self.send_json(library.list(
                     case_code, kind, offset=offset, limit=limit,
-                    filter_text=params.get("filter", [""])[0]))
+                    filter_text=params.get("filter", [""])[0], focus=params.get("focus", [""])[0]))
             else:
                 data = json.dumps(library.export(case_code, kind), ensure_ascii=False, indent=2).encode("utf-8")
                 self.send_payload(data, "application/json; charset=utf-8",

@@ -113,6 +113,48 @@ class LiteratureMigrationTests(unittest.TestCase):
 
 
 class LiteratureTopicTests(unittest.TestCase):
+    def test_citation_lookup_matches_crawled_doi_and_keeps_new_topic_link_visible(self):
+        with tempfile.TemporaryDirectory() as temp:
+            library = LiteratureStore(WorkspaceStore(Path(temp) / "workspace.sqlite3"))
+            doi = "10.1109/tpami.2016.2577031"
+            citation = {"title": "Faster R-CNN", "url": "https://doi.org/" + doi}
+            with patch("literature.fetch_records", return_value=[{"DOI": doi, "title": ["Faster R-CNN"]}]):
+                library.collect({"case": "FIN"})
+            old, = library.list("FIN")["articles"]
+            for index in range(35):
+                library.save_citation({"case": "MED", "citation": {"title": f"Paper {index}", "doi": f"10.1000/paper{index}"}})
+            matches = library.citation_status({"citations": [
+                {**citation, "case": "MED"}, {"url": "https://example.org/unknown"}, {"url": "invalid"},
+            ]})["matches"]
+            self.assertEqual(matches, [{"article_id": old["id"], "case_code": "FIN"}, None, None])
+            saved = library.save_citation({"case": "MED", "citation": citation})
+            self.assertEqual(saved, {"article_id": old["id"], "added": True})
+            self.assertEqual(library.list("MED", limit=30)["articles"][0]["id"], old["id"])
+            self.assertEqual(library.citation_status({"citations": [{**citation, "case": "MED"}]})["matches"][0]["case_code"], "MED")
+            newest = library.list("MED", limit=1)["articles"][0]["id"]
+            focus = library.list("MED", offset=35, limit=1)["articles"][0]["id"]
+            self.assertEqual(library.list("MED", limit=1, focus=focus)["articles"][0]["id"], focus)
+            self.assertEqual(library.list("MED", offset=1, limit=1, focus=focus)["articles"][0]["id"], newest)
+
+    def test_chat_citations_archive_to_multiple_topics_without_replacing_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            library = LiteratureStore(WorkspaceStore(Path(temp) / "workspace.sqlite3"))
+            topic = library.save_topic({"label": "分割实验"})["code"]
+            citation = {"title": "U-Net", "url": "https://doi.org/10.48550/arxiv.1505.04597",
+                        "year": "2015", "authors": "Ronneberger et al.", "abstract": "Method abstract"}
+            first = library.save_citation({"case": "MED", "citation": citation})
+            self.assertTrue(first["added"])
+            retry = {"title": "U-Net shortened", "url": "https://arxiv.org/abs/1505.04597v1"}
+            self.assertEqual(library.save_citation({"case": "MED", "citation": retry}),
+                             {"article_id": first["article_id"], "added": False})
+            self.assertEqual(library.save_citation({"case": topic, "citation": retry}), first)
+            stored, = library.list(topic)["articles"]
+            self.assertEqual(stored["abstract"], "Method abstract")
+            self.assertEqual(stored["doi"], "10.48550/arxiv.1505.04597")
+            self.assertEqual(library.export(topic)["records"][0]["article"]["title"], "U-Net")
+            with self.assertRaises(WorkspaceError):
+                library.save_citation({"case": topic, "citation": {"title": "Invalid", "url": "javascript:alert(1)"}})
+
     def test_collection_assignment_and_rename_keep_the_same_topic(self):
         route_paper = {"DOI": "10.1000/transit", "title": ["Metro passenger flow forecasting"]}
         route_data = {"id": 404, "metadata": {
@@ -137,7 +179,10 @@ class LiteratureTopicTests(unittest.TestCase):
             old, = library.list("MED")["articles"]
             self.assertTrue(library.save_to_topic(old["id"], code)["added"])
             self.assertFalse(library.save_to_topic(old["id"], code)["added"])
+            self.assertTrue(library.save_to_topic(old["id"], "EPI")["added"])
+            self.assertFalse(library.save_to_topic(old["id"], "EPI")["added"])
             self.assertTrue(library.save_to_topic(dataset["id"], second)["added"])
+            self.assertTrue(library.save_to_topic(dataset["id"], "FIN")["added"])
             self.assertFalse(library.has_record(code, dataset["id"], "article"))
 
             renamed = library.save_topic({"code": code, "label": "城市轨道交通", "query": "metro passenger flow"})
@@ -149,6 +194,8 @@ class LiteratureTopicTests(unittest.TestCase):
             self.assertEqual(reopened.export(code)["case"], code)
             self.assertTrue(reopened.has_record(code, paper["id"], "article"))
             self.assertTrue(reopened.has_record(second, dataset["id"], "dataset"))
+            self.assertTrue(reopened.has_record("EPI", old["id"], "article"))
+            self.assertTrue(reopened.has_record("FIN", dataset["id"], "dataset"))
             with self.assertRaisesRegex(WorkspaceError, "同名"):
                 reopened.save_topic({"label": "城市轨道交通"})
 

@@ -451,8 +451,9 @@ function mappingCard(item, index, refs, lead) {
   return card;
 }
 
-function evidenceDrawer(items, index, refs) {
+function evidenceDrawer(items, index, refs, caseCode) {
   const evidence = element("details", "evidence");
+  evidence.addEventListener("toggle", () => { if (evidence.open) checkCitationControls(evidence); });
   evidence.append(element("summary", "", "参考依据 · " + items.length + " 条"));
   for (const item of items) {
     const entry = element("article", "reference");
@@ -472,6 +473,15 @@ function evidenceDrawer(items, index, refs) {
       source.append(heading);
       if (paper.details) source.append(element("p", "", paper.details));
       if (paper.urls.length > 1) source.append(referenceLinkList(paper.urls));
+      if (paper.title && paper.urls.length) {
+        const year = paper.title.match(/\s*[（(]((?:19|20)\d{2})[）)]$/);
+        const url = paper.urls.find((item) => item.hostname === "doi.org") || paper.urls[0];
+        const authors = paper.details.match(/(?:^|\n)作者[：:]\s*([^\n]+)/)?.[1] || "";
+        source.append(citationSaveControl({
+          title: year ? paper.title.slice(0, year.index) : paper.title,
+          year: year?.[1] || "", authors, url: url.href,
+        }, caseCode));
+      }
       entry.append(source);
     }
     if (unassigned.length) entry.append(referenceLinkList(unassigned));
@@ -749,9 +759,10 @@ function renderReply(turn, index, view) {
   if (notice) body.append(element("p", "reply-note", statusText(notice)));
   const coverage = coverageNote(payload, turn);
   if (coverage) body.append(coverage);
-  if (payload.references.length) body.append(evidenceDrawer(payload.references, index, refs));
+  const citationCase = payload.retrieval_case || turn.caseCode;
+  if (payload.references.length) body.append(evidenceDrawer(payload.references, index, refs, citationCase));
   if (payload.external_sources?.length) body.append(externalSources(payload.external_sources, index, {
-    open: !payload.answer, library: payload.kind === "library", listOnly: payload.list_only,
+    open: !payload.answer, library: payload.kind === "library", listOnly: payload.list_only, caseCode: citationCase,
   }));
   if (payload.local_sources?.length) body.append(localSources(payload.local_sources, index, payload.kind === "files"));
   if (payload.published_sources?.length) body.append(publishedSources(payload.published_sources, payload.retrieval_case || turn.caseCode));
@@ -1098,8 +1109,9 @@ function publishedSources(sources, caseCode) {
   return drawer;
 }
 
-function externalSources(sources, index, { open = false, library = false, listOnly = false } = {}) {
+function externalSources(sources, index, { open = false, library = false, listOnly = false, caseCode = "" } = {}) {
   const drawer = element("details", "local-sources external-sources");
+  drawer.addEventListener("toggle", () => { if (drawer.open) checkCitationControls(drawer); });
   drawer.open = open;
   const label = library ? "已采集文献摘要" : listOnly ? "文献详情与原文" : "外部文献检索";
   drawer.append(element("summary", "", label + " · " + sources.length + " 篇"));
@@ -1118,6 +1130,9 @@ function externalSources(sources, index, { open = false, library = false, listOn
       entry.append(element("p", "external-abstract", source.abstract));
     } else {
       entry.append(element("p", "", "仅书目信息 · 可打开原文"));
+    }
+    if (source.title && (url || source.doi)) {
+      entry.append(citationSaveControl({ ...source, year: String(source.year || ""), url: url?.href || "" }, caseCode));
     }
     drawer.append(entry);
   }

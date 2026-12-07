@@ -34,6 +34,7 @@ let literatureOpenRevision = 0;
 let lastLiteratureCase = "";
 let literatureRevision = 0;
 let literatureSelection = "";
+let literatureFocusedId = "";
 let literatureDetailRevision = 0;
 let collectingLiterature = false;
 let candidateArticle = null;
@@ -48,19 +49,20 @@ async function loadLiteratureTopics() {
   literatureTopics = data.topics;
 }
 
-function fillLiteratureTopicSelect(select, current, { customOnly = false, all = "", exclude = "" } = {}) {
+function fillLiteratureTopicSelect(select, current, { all = "", disabledCode } = {}) {
   const option = (item) => {
-    const node = element("option", "", item.label);
+    const isCurrent = item.code === disabledCode;
+    const node = element("option", "", isCurrent ? `${item.label}（当前主题）` : item.label);
     node.value = item.code;
+    node.disabled = isCurrent;
     return node;
   };
   const options = all ? [option({ code: "", label: all })] : [];
-  if (!customOnly) options.push(...cases.map(option));
-  const topics = literatureTopics.filter((item) => item.code !== exclude);
-  if (topics.length) {
+  options.push(...cases.map(option));
+  if (literatureTopics.length) {
     const group = element("optgroup", "");
     group.label = "自定义主题";
-    group.append(...topics.map(option));
+    group.append(...literatureTopics.map(option));
     options.push(group);
   }
   select.replaceChildren(...options);
@@ -90,12 +92,12 @@ function showLiteratureTopicForm(topic = null, visible = true) {
 
 function literatureTopicDestination(article) {
   const current = literatureCase.value;
-  if (!literatureTopics.some((item) => item.code !== current)) return null;
+  if (![...cases, ...literatureTopics].some((item) => item.code !== current)) return null;
   const form = element("form", "literature-topic-file");
   const select = element("select", "");
   select.setAttribute("aria-label", "保存到哪个主题");
-  fillLiteratureTopicSelect(select, "", { customOnly: true, all: "选择主题", exclude: current });
-  const save = element("button", "secondary-button", "保存到主题");
+  fillLiteratureTopicSelect(select, "", { all: "选择主题", disabledCode: current });
+  const save = element("button", "file-action", "保存到主题");
   save.type = "submit";
   save.disabled = true;
   const status = element("span", "file-meta");
@@ -118,6 +120,109 @@ function literatureTopicDestination(article) {
   });
   form.append(select, save, status);
   return form;
+}
+
+const citationControls = new WeakMap();
+const pendingCitationLookups = new Set();
+let citationLookupScheduled = false;
+
+function checkCitationControls(root) {
+  const areas = root.matches?.(".citation-save") ? [root] : root.querySelectorAll(".citation-save");
+  for (const area of areas) {
+    const control = citationControls.get(area);
+    if (!control) continue;
+    control.revision += 1;
+    pendingCitationLookups.add(area);
+  }
+  if (citationLookupScheduled || !pendingCitationLookups.size) return;
+  citationLookupScheduled = true;
+  queueMicrotask(() => {
+    const connected = [...pendingCitationLookups].filter((area) => area.isConnected);
+    pendingCitationLookups.clear();
+    citationLookupScheduled = false;
+    for (let start = 0; start < connected.length; start += 60) {
+      const batch = connected.slice(start, start + 60).map((area) => {
+        const control = citationControls.get(area);
+        return { area, control, revision: control.revision };
+      });
+      const apply = (matches) => batch.forEach(({ area, control, revision }, index) => {
+        if (area.isConnected && control.revision === revision) control.render(matches?.[index]);
+      });
+      request("/api/literature/citation-status", { citations: batch.map(({ control }) => control.citation) })
+        .then(({ matches }) => apply(matches), () => apply());
+    }
+  });
+}
+
+function citationSaveControl(citation, caseCode) {
+  const area = element("div", "literature-topic-file citation-save");
+  const status = element("span", "file-meta");
+  status.setAttribute("role", "status");
+  let editing = false;
+  let saved;
+  function render(match, focus = false) {
+    if (editing || (match === undefined && saved)) return;
+    if (saved?.article_id === match?.article_id && saved?.case_code === match?.case_code && area.childElementCount > 1) return;
+    const wasFocused = area.contains(document.activeElement);
+    saved = match;
+    const action = saved ? button("file-action", "查看已保存文献",
+      () => openLiterature(saved.case_code, saved.article_id)) : reveal;
+    area.replaceChildren(action, status);
+    if (focus || wasFocused) action.focus();
+  }
+  const reveal = button("file-action", "保存到文献库", async () => {
+    if (reveal.disabled) return;
+    editing = true;
+    reveal.disabled = true;
+    try {
+      await loadLiteratureTopics();
+      const select = element("select", "");
+      select.setAttribute("aria-label", "归档到研究主题");
+      fillLiteratureTopicSelect(select, caseCode || lastLiteratureCase);
+      const form = element("form", "literature-topic-file");
+      const save = element("button", "file-action", "保存到此主题");
+      save.type = "submit";
+      const cancel = button("file-action", "取消", () => {
+        editing = false;
+        area.replaceChildren(reveal, status);
+        reveal.focus();
+        checkCitationControls(area);
+      });
+      form.append(select, save, cancel);
+      area.replaceChildren(form, status);
+      status.textContent = "";
+      select.focus();
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!select.value || save.disabled) return;
+        const code = select.value;
+        const label = select.selectedOptions[0].textContent;
+        save.disabled = select.disabled = cancel.disabled = true;
+        status.textContent = "正在保存…";
+        try {
+          const result = await request("/api/literature/save-citation", { case: code, citation });
+          status.textContent = result.added ? `已保存到「${label}」` : `「${label}」已有这篇文献`;
+          citationControls.get(area).citation.case = code;
+          editing = false;
+          render({ article_id: result.article_id, case_code: code }, true);
+          checkCitationControls(document);
+        } catch (error) {
+          status.textContent = error.message;
+          save.disabled = select.disabled = cancel.disabled = false;
+        }
+      });
+    } catch (error) {
+      editing = false;
+      status.textContent = error.message;
+    } finally {
+      reveal.disabled = false;
+    }
+  });
+  area.append(status);
+  citationControls.set(area, { citation: { url: citation.url, doi: citation.doi, article_id: citation.article_id,
+    case: caseCode }, render, revision: 0 });
+  checkCitationControls(area);
+  return area;
 }
 
 function articleLink(url, label) {
@@ -260,10 +365,14 @@ function articleDetails(article) {
     });
     literatureDetail.append(download, progress);
   }
-  literatureDetail.append(
-    button("file-action", "生成候选条目", () => generateCandidates([article.id])),
-    button("file-action", "加入待核对条目", () => openCandidate(article, literatureCase.value)),
-  );
+  const candidateStatus = element("p", "file-meta literature-action-status");
+  candidateStatus.setAttribute("role", "status");
+  const candidateNext = element("div", "");
+  const generate = button("file-action", "生成候选条目", () => {
+    generateCandidates([article.id], { status: candidateStatus, trigger: generate, next: candidateNext });
+  });
+  const manual = button("file-action", "加入待核对条目", () => openCandidate(article, literatureCase.value));
+  literatureDetail.append(generate, " ", manual, candidateStatus, candidateNext);
 }
 
 function datasetFiles(dataset) {
@@ -386,6 +495,7 @@ function literaturePageParams(offset = 0) {
     limit: LITERATURE_PAGE_SIZE,
     offset,
     ...(appliedLiteratureFilter && { filter: appliedLiteratureFilter }),
+    ...(literatureFocusedId && { focus: literatureFocusedId }),
   });
 }
 
@@ -429,6 +539,7 @@ async function loadMoreLiterature() {
 async function refreshLiterature({ message, selection = "", keepSelection = false, focusFrom = null } = {}) {
   clearTimeout(literatureFilterTimer);
   appliedLiteratureFilter = literatureFilter.value.trim();
+  literatureFocusedId = selection;
   const revision = ++literatureRevision;
   const code = literatureCase.value;
   const kind = literatureKinds.querySelector(":checked").value;
@@ -576,6 +687,7 @@ byId("literature-form").addEventListener("submit", async (event) => {
     const result = await request("/api/literature/collect", {
       case: caseCode, kind, query: literatureQuery.value, limit: Number(byId("literature-limit").value),
     });
+    checkCitationControls(document);
     const unit = kind === "dataset" ? " 个数据集" : " 篇";
     const message = "采集 " + result.found + unit + "，新增 " + result.added + unit;
     await refreshLiterature({ message });
@@ -611,6 +723,7 @@ literatureExpand.addEventListener("click", async () => {
     const result = await request("/api/literature/expand", {
       case: literatureCase.value, limit_per_query: 4,
     });
+    checkCitationControls(document);
     const counts = Object.entries(result.provider_counts || {})
       .map(([name, value]) => `${name} ${value}`).join("，");
     const suffix = result.errors?.length ? `；部分来源未完成：${result.errors[0]}` : "";
@@ -630,12 +743,14 @@ literatureExpand.addEventListener("click", async () => {
   }
 });
 
-async function generateCandidates(articleIds) {
-  if (collectingLiterature || savingLiteratureTopic || !articleIds.length) return;
-  if (!modelConfigured) {
-    literatureMessage.textContent = "请先在 API 设置中配置模型，再生成候选条目";
+async function generateCandidates(articleIds, { status = literatureMessage, trigger = literatureGenerate, next = null } = {}) {
+  if (!articleIds.length) return;
+  if (collectingLiterature || savingLiteratureTopic) {
+    status.textContent = "另一项文献操作正在进行，请稍候";
     return;
   }
+  const caseCode = literatureCase.value;
+  next?.replaceChildren();
   collectingLiterature = true;
   updateLiteratureTopicControls();
   literatureCollect.disabled = true;
@@ -643,37 +758,52 @@ async function generateCandidates(articleIds) {
   literatureGenerate.disabled = true;
   literatureCase.disabled = true;
   literatureKinds.disabled = true;
+  trigger.disabled = true;
   let created = 0;
   let skipped = 0;
   let failed = 0;
+  let failure = "";
   try {
     for (const [index, articleId] of articleIds.entries()) {
-      literatureMessage.textContent =
-        `正在从文献生成候选 ${index + 1}/${articleIds.length}，可能需要几十秒…`;
+      status.textContent = articleIds.length === 1 ? "正在生成候选条目…" :
+        `正在处理第 ${index + 1} 篇 · 本批共 ${articleIds.length} 篇…`;
       try {
         const result = await request(`/api/literature/${articleId}/candidates`, {
-          case: literatureCase.value,
+          case: caseCode,
         });
         created += result.created.length;
         skipped += result.skipped.length;
       } catch (error) {
         failed += 1;
-        if (error.message.includes("配置模型")) {
-          literatureMessage.textContent = error.message;
-          return;
-        }
+        failure ||= error.message;
+        if (error.message.includes("配置模型")) break;
       }
     }
-    literatureMessage.textContent =
-      `生成候选：新增 ${created} 条，跳过重复 ${skipped} 条`
-      + (failed ? `，失败 ${failed} 篇` : "");
-    if (created) note("候选条目已生成，可在「工具 → 待核对条目」审核", "success");
+    if (created || skipped) {
+      status.textContent = `新增 ${created} 条候选 · 跳过重复 ${skipped} 条`
+        + (failed ? ` · ${failed} 篇处理失败，${failure}` : "");
+      next?.append(button("file-action", "查看待核对条目", () => {
+        literatureDialog.close();
+        openCandidates(caseCode);
+      }));
+      if (created) note("候选条目已生成，可在「工具 → 待核对条目」审核", "success");
+    } else if (failure) {
+      status.textContent = failure.includes("配置模型") ? "连接模型后即可生成候选条目" : failure;
+      if (failure.includes("配置模型") || /API Key|密钥|模型接口/.test(failure)) {
+        const configure = button("file-action", "打开 API 设置", () => showModelSettings(undefined, null));
+        if (next) next.append(configure);
+        else status.append(" ", configure);
+      }
+    } else {
+      status.textContent = "未生成候选条目，可核对论文摘要后手动加入待核对条目";
+    }
   } finally {
     collectingLiterature = false;
     updateLiteratureTopicControls();
     literatureCase.disabled = false;
     literatureKinds.disabled = false;
     literatureCollect.disabled = false;
+    trigger.disabled = false;
     literatureExpand.disabled = literatureKinds.querySelector(":checked").value === "dataset";
     literatureGenerate.disabled = literatureKinds.querySelector(":checked").value === "dataset" || !literatureTotal;
   }

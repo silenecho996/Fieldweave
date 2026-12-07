@@ -11,7 +11,7 @@ import re
 from threading import Lock
 from unicodedata import normalize
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote, urlencode
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -550,11 +550,8 @@ class LiteratureStore:
                                 (case_code, article_id, kind)).fetchone() is not None
 
     def save_to_topic(self, article_id, code):
+        self.settings(code)
         with self.workspace.connect(write=True) as conn:
-            if not isinstance(code, str) or not conn.execute(
-                "SELECT 1 FROM literature_topics WHERE code=?", (code,)
-            ).fetchone():
-                raise WorkspaceError(404, "找不到这个自定义主题")
             record = conn.execute("SELECT kind FROM literature_cases WHERE article_id=? LIMIT 1",
                                   (article_id,)).fetchone()
             if not record:
@@ -563,7 +560,97 @@ class LiteratureStore:
                                   (code, article_id, record["kind"]))
             return {"added": bool(cursor.rowcount)}
 
-    def list(self, case_code, kind="article", offset=0, limit=None, *, filter_text=""):
+    @staticmethod
+    def citation_identity(citation):
+        url = field_text(citation.get("url", ""), "原文链接", 2000)
+        doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", clean(citation.get("doi"), 300), flags=re.I).lower()
+        try:
+            link = urlsplit(url)
+            if url and (link.scheme not in {"https", "http"} or not link.hostname or link.username or link.password):
+                raise ValueError
+        except ValueError as error:
+            raise WorkspaceError(400, "原文链接格式不正确") from error
+        if not doi and link.hostname in {"doi.org", "dx.doi.org"}:
+            doi = unquote(link.path.lstrip("/")).lower()
+        arxiv_id = (doi.removeprefix("10.48550/arxiv.") if doi.startswith("10.48550/arxiv.") else
+                    link.path.removeprefix("/abs/") if link.hostname in {"arxiv.org", "www.arxiv.org"}
+                    and link.path.startswith("/abs/") else "")
+        arxiv_id = re.sub(r"v\d+$", "", arxiv_id, flags=re.I)
+        if (not doi or doi.startswith("10.48550/arxiv.")) and re.fullmatch(
+                r"(?:\d{4}\.\d{4,5}|[a-z.-]+/\d{7})", arxiv_id, re.I):
+            doi = f"10.48550/arxiv.{arxiv_id.lower()}"
+        else:
+            arxiv_id = ""
+        doi = doi if DOI.fullmatch(doi) else ""
+        if not url and doi:
+            url = "https://doi.org/" + quote(doi, safe="/")
+        article_id = sha256((doi or "URL:" + url.split("#", 1)[0]).encode()).hexdigest()[:32] if url else ""
+        older_arxiv_id = sha256(f"arXiv:{arxiv_id}".encode()).hexdigest()[:32] if arxiv_id else ""
+        return article_id, older_arxiv_id, doi, url
+
+    @staticmethod
+    def find_citation(conn, identity, case_code, local_id=""):
+        article_id, older_arxiv_id, doi, url = identity
+        if not isinstance(local_id, str) or not re.fullmatch(r"[a-f0-9]{32}", local_id):
+            local_id = ""
+        order = " ORDER BY c.case_code=? DESC, c.rowid DESC LIMIT 1"
+        base = """SELECT c.article_id, c.case_code FROM literature_cases c
+                  WHERE c.kind='article' AND """
+        match = conn.execute(base + "c.article_id IN (?, ?, ?)" + order,
+                             (article_id, older_arxiv_id, local_id, case_code)).fetchone()
+        if match or not url:
+            return match
+        return conn.execute(base + """c.article_id IN (SELECT id FROM literature_articles
+                            WHERE json_extract(data, '$.url')=? OR lower(json_extract(data, '$.doi'))=?)""" + order,
+                            (url, doi or None, case_code)).fetchone()
+
+    def citation_status(self, payload):
+        records = ensure_object(payload).get("citations")
+        if not isinstance(records, list) or len(records) > 60:
+            raise WorkspaceError(400, "每次最多核对 60 条引用")
+        matches = []
+        with self.workspace.connect() as conn:
+            for record in records:
+                try:
+                    citation = ensure_object(record)
+                    code = citation.get("case")
+                    match = self.find_citation(conn, self.citation_identity(citation),
+                                               code if isinstance(code, str) else "", citation.get("article_id"))
+                except WorkspaceError:
+                    match = None
+                matches.append(dict(match) if match else None)
+        return {"matches": matches}
+
+    def save_citation(self, payload):
+        payload = ensure_object(payload)
+        code = payload.get("case")
+        self.settings(code)
+        citation = ensure_object(payload.get("citation"))
+        title = clean(citation.get("title"), 800)
+        identity = self.citation_identity(citation)
+        article_id, _, doi, url = identity
+        if not title or not url:
+            raise WorkspaceError(400, "请提供论文标题和 DOI 或原文链接")
+        with self.workspace.connect(write=True) as conn:
+            previous = self.find_citation(conn, identity, code, citation.get("article_id"))
+            if previous:
+                article_id = previous["article_id"]
+                cursor = conn.execute("INSERT OR IGNORE INTO literature_cases (case_code, article_id, kind) VALUES (?, ?, 'article')",
+                                      (code, article_id))
+                return {"article_id": article_id, "added": bool(cursor.rowcount)}
+            venue = clean(citation.get("venue"), 300)
+            article = {
+                "id": article_id, "title": title, "authors": clean(citation.get("authors"), 1500),
+                "year": clean(citation.get("year"), 10), "journal": venue, "venue": venue,
+                "doi": doi, "provider": "对话引用", "url": url,
+                "abstract": clean(citation.get("abstract"), 14000), "pmcid": "", "can_fetch": False,
+                "citation_count": 0, "open_access": False, "topics": [],
+            }
+            raw = {**article, "source_provider": clean(citation.get("provider"), 80)}
+            self._store_article(conn, code, "article", article["provider"], article, raw)
+        return {"article_id": article_id, "added": True}
+
+    def list(self, case_code, kind="article", offset=0, limit=None, *, filter_text="", focus=""):
         provider, query = self.settings(case_code, kind)
         if type(offset) is not int or offset < 0:
             raise WorkspaceError(400, "分页起点不正确")
@@ -588,8 +675,12 @@ class LiteratureStore:
                 conn.create_function("literature_matches", 1, matches)
                 base_sql += " AND literature_matches(a.data)"
                 total = conn.execute("SELECT count(*) " + base_sql, params).fetchone()[0]
-            sql = ("SELECT a.data, a.collected_at, a.fulltext IS NOT NULL AS has_fulltext "
-                   + base_sql + " ORDER BY a.collected_at DESC, a.rowid DESC")
+            sql = "SELECT a.data, a.collected_at, a.fulltext IS NOT NULL AS has_fulltext " + base_sql
+            sql += " ORDER BY "
+            if focus:
+                sql += "a.id=? DESC, "
+                params.append(focus)
+            sql += "c.rowid DESC"
             if limit is not None:
                 sql += " LIMIT ? OFFSET ?"
                 params.extend((limit, offset))
