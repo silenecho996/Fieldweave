@@ -614,8 +614,8 @@ function localMethodOverview(payload) {
 }
 
 function localReplyOverview(payload) {
-  if (payload.background_only || payload.guidance) return "";
-  return localMethodOverview(payload) || localAlignmentOverview(payload);
+  if (payload.background_only) return "";
+  return localAlignmentOverview(payload) || (payload.guidance ? "" : localMethodOverview(payload));
 }
 
 function matchingResults(payload, index, refs, overview) {
@@ -743,7 +743,10 @@ function renderReply(turn, index, view) {
   if (payload.results.length && (!overview || payload.results.length > 1)) {
     body.append(matchingResults(payload, index, refs, overview));
   }
-  if (payload.notice) body.append(element("p", "reply-note", statusText(payload.notice)));
+  const notice = overview && ["insufficient", "unavailable"].includes(payload.verification?.status)
+    ? "模型正文未保留，已显示知识库中可核对的说明。"
+    : payload.notice;
+  if (notice) body.append(element("p", "reply-note", statusText(notice)));
   const coverage = coverageNote(payload, turn);
   if (coverage) body.append(coverage);
   if (payload.references.length) body.append(evidenceDrawer(payload.references, index, refs));

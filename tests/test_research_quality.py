@@ -354,6 +354,103 @@ class ResearchQualityTests(unittest.TestCase):
         self.assertIn(question, generate.call_args.args[2])
         self.assertEqual(generate.call_args.args[0].effort, "none")
 
+    def test_guidance_only_keeps_curated_method_explanation_across_cases(self):
+        profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+        guidance = "先核对输入和标签，再留出独立测试样本。"
+        for case, question, entry_id in (
+            ("FIN", "有历史借款人的资料和违约标签。想估计新申请人的违约概率，可以参考什么方法？", "FIN-01"),
+            ("MED", "我有腹部 CT 切片和人工标注，想自动勾出肝脏轮廓，可以参考哪些方法？", "MED-01"),
+            ("EPI", "我有按月统计的病例数，想预测未来几个月，SARIMA 可以作为基线吗？", "EPI-04"),
+        ):
+            for rejected_claim in ("", f"模型草稿中的未经核对结论 [{entry_id}]。\n\n"):
+                with self.subTest(case=case, rejected=bool(rejected_claim)):
+                    draft = f"{rejected_claim}{app.GUIDANCE_MARKER}\n{guidance}"
+                    with patch.object(app, "generate", return_value=(draft, "")):
+                        reply = self.ask(question, case=case, profile=profile, guidance_verifier=lambda *_: True,
+                                         claim_verifier=lambda *_: {"claims": []})
+                    self.assertIn(f"[{entry_id}]", reply["answer"])
+                    self.assertIn(app.method_note(entry_id)["definition"], reply["answer"])
+                    self.assertNotIn("未经核对结论", reply["answer"])
+                    self.assertEqual(reply["guidance"], guidance)
+
+    def test_source_follow_up_reuses_supporting_links_from_the_previous_method(self):
+        for case, topic, expected in (
+            ("MED", UNET_QUESTION, "MED-01"),
+            ("FIN", "有历史借款人的资料和违约标签。想估计新申请人的违约概率，可以参考什么方法？", "FIN-01"),
+            ("EPI", "我有按月病例数，先用 SARIMA 做时间序列预测可以吗？", "EPI-04"),
+        ):
+            with self.subTest(case=case):
+                previous = self.ask(topic, case=case)
+                recent = [{"question": topic, "response": previous}]
+                fetch = Mock()
+                for follow_up in ("你的依据是什么，给我几篇能够支撑你的依据的论文", "你这个建议有论文依据吗？"):
+                    reply = self.ask(follow_up, case=case, recent=recent, external_fetcher=fetch)
+                    self.assertTrue(reply["context"]["follow_up"])
+                    self.assertEqual([ref["entry_id"] for ref in reply["references"]], [expected])
+                    self.assertTrue(reply["references"][0]["links"])
+                    self.assertIn(f"[{expected}]", reply["answer"])
+                fetch.assert_not_called()
+
+    def test_source_follow_up_searches_using_previous_question_when_links_are_missing(self):
+        topic = "我想用轻量分割模型识别无人机照片上的道路裂缝。应如何开始？"
+        previous = {"kind": "general", "answer": "可以从轻量图像分割基线开始。"}
+        recent = [{"question": topic, "response": previous}]
+        fetch = Mock(return_value={"sources": []})
+        reply = self.ask("给我几篇相关论文", recent=recent, external_fetcher=fetch)
+        fetch.assert_called_once()
+        self.assertIn("无人机照片上的道路裂缝", fetch.call_args.args[0])
+        self.assertTrue(reply["context"]["follow_up"])
+
+        fetch.reset_mock()
+        self.ask("给我几篇关于地铁客流预测的论文", recent=recent, external_fetcher=fetch)
+        fetch.assert_called_once()
+        self.assertIn("地铁客流预测", fetch.call_args.args[0])
+        self.assertNotIn("无人机", fetch.call_args.args[0])
+
+    def test_demo_moves_from_clinical_goal_to_method_and_supporting_sources(self):
+        alignment_question = ("老师让我在腹部 CT 上把肝脏找出来，后来又说要沿着边缘勾一圈，用来量每张切片上的面积。"
+                              "组里有人建议用目标检测，给肝脏画个框。这样够用吗？模型最后应该给我什么？")
+        method_question = ("医生已经逐张勾好了腹部 CT 的肝脏轮廓。下周组会想先做一个二维分割基线。"
+                           "你会优先推荐什么方法？这样选的依据是什么？")
+        alignment = self.ask(alignment_question)
+        self.assertEqual(alignment["mode"], "concept")
+        self.assertEqual({row["task"] for row in alignment["alignment_detail"]["rows"]},
+                         {"目标检测", "图像分割", "图像分类"})
+
+        recent = [{"question": alignment_question, "response": alignment}]
+        method = self.ask(method_question, recent=recent)
+        self.assertEqual(method["mode"], "method")
+        self.assertEqual(method["results"][0]["entry_id"], "MED-01")
+
+        recent.append({"question": method_question, "response": method})
+        basis = self.ask("你的依据是什么，给我几篇能够支撑你的依据的论文", recent=recent)
+        self.assertEqual([ref["entry_id"] for ref in basis["references"]], ["MED-01"])
+
+    def test_model_failure_leaves_curated_overview_visible(self):
+        profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+        for question, key in ((UNET_QUESTION, "definition"),
+                              ("勾画肝脏轮廓和大致定位，对应什么任务？", "alignment_detail")):
+            with self.subTest(question=question):
+                with patch.object(app, "generate", side_effect=app.ModelError(502, "模型暂时不可用")):
+                    reply = self.ask(question, profile=profile, guidance_verifier=lambda *_: True)
+                self.assertFalse(reply["answer"])
+                self.assertFalse(reply.get("background_only"))
+                self.assertTrue(reply.get(key) or reply["results"][0].get(key))
+
+    def test_guidance_cannot_tune_a_threshold_on_the_test_sample(self):
+        profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+        question = "有历史借款人的资料和违约标签。想估计新申请人的违约概率，可以参考什么方法？"
+        for allowed, advice in (
+            (False, "输出概率后用独立测试样本选阈值和评估。最后仍要按时间留出数据。"),
+            (True, "不要用独立测试样本选阈值。用验证集选择阈值，再在独立测试集评估。"),
+        ):
+            with self.subTest(allowed=allowed):
+                reviewer = Mock(return_value=True)
+                with patch.object(app, "generate", return_value=(f"{app.GUIDANCE_MARKER}\n{advice}", "")):
+                    reply = self.ask(question, case="FIN", profile=profile, guidance_verifier=reviewer)
+                self.assertEqual(bool(reply.get("guidance")), allowed)
+                self.assertEqual(reviewer.called, allowed)
+
     def test_guidance_cannot_carry_unsupported_research_claims_or_citations(self):
         profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
         for advice in ("这个设置可以保证 100% 的预测准确率。", "用新方法能够达到绝对可靠的效果 [EPI-04]。"):

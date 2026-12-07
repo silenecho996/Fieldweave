@@ -21,6 +21,17 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test("model fallback still shows curated concept and method explanations", () => {
+  const runtime = vm.createContext({});
+  vm.runInContext(sourceBetween("app-chat.js", "function localAlignmentOverview", "function matchingResults"), runtime);
+  const method = { mode: "method", results: [{ method: "U-Net", definition: "输出像素级掩膜" }] };
+  const concept = { mode: "concept", results: [{ source: "勾轮廓", target: "图像分割" }],
+    alignment_detail: { heading: "轮廓对应图像分割" }, guidance: "补齐轮廓" };
+  assert.match(runtime.localReplyOverview(method), /输出像素级掩膜/);
+  assert.match(runtime.localReplyOverview(concept), /轮廓对应图像分割/);
+  assert.equal(runtime.localReplyOverview({ ...concept, background_only: true }), "");
+});
+
 function workspace() {
   const first = { question: "原来的问题", caseCode: "MED", response: { answer: "旧回答" } };
   const other = { question: "另一个聊天", caseCode: "MED", response: { answer: "独立回答" } };

@@ -337,6 +337,25 @@ class WorkspaceTests(unittest.TestCase):
             "evidence": "Ronneberger et al.", "notes": "待核对",
         }
 
+    def test_approve_pending_candidates_only_changes_selected_pending_rows(self):
+        selected, other, rejected, approved = [
+            self.store.candidate(self.candidate_payload(title))["id"]
+            for title in ("本批候选", "其他候选", "已驳回", "已通过")
+        ]
+        self.store.review_candidate(rejected, "rejected", "保留审核意见")
+        self.store.review_candidate(approved, "approved")
+        ids = [selected, selected, rejected, approved, uuid.uuid4().hex]
+        self.assertEqual(self.store.approve_pending_candidates(ids), 1)
+        self.assertEqual(self.store.approve_pending_candidates(ids), 0)
+        rows = {item["id"]: item for item in self.store.candidates()}
+        self.assertEqual(rows[selected]["status"], "approved")
+        self.assertTrue(rows[selected]["reviewed_at"])
+        self.assertEqual(rows[other]["status"], "pending")
+        self.assertEqual(rows[rejected]["status"], "rejected")
+        self.assertEqual(rows[rejected]["review_note"], "保留审核意见")
+        self.assertIsNone(rows[selected]["merged_entry_id"])
+        self.assertFalse(self.store.knowledge_entries())
+
     def test_candidate_edit_and_review(self):
         candidate = self.store.candidate(self.candidate_payload())
         self.assertEqual(candidate["status"], "pending")

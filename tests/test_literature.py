@@ -112,6 +112,47 @@ class LiteratureMigrationTests(unittest.TestCase):
             self.assertEqual([item["id"] for item in library.list("MED", "dataset")["articles"]], ["a2"])
 
 
+class LiteratureTopicTests(unittest.TestCase):
+    def test_collection_assignment_and_rename_keep_the_same_topic(self):
+        route_paper = {"DOI": "10.1000/transit", "title": ["Metro passenger flow forecasting"]}
+        route_data = {"id": 404, "metadata": {
+            "title": "Metro ridership records", "description": "Hourly counts", "publication_date": "2025-01-01",
+            "access_right": "open", "resource_type": {"type": "dataset"}, "doi": "10.5281/zenodo.404",
+        }}
+        with tempfile.TemporaryDirectory() as temp:
+            store = WorkspaceStore(Path(temp) / "workspace.sqlite3")
+            library = LiteratureStore(store)
+            name = "城市交通"
+            topic = library.save_topic({"label": name, "query": "metro ridership"})
+            code = topic["code"]
+            second = library.save_topic({"label": "校园交通"})["code"]
+            with patch("literature.fetch_records", side_effect=[[EUROPE_PMC_RAW], [route_paper], [route_data]]) as fetch:
+                library.collect({"case": "MED"})
+                library.collect({"case": code})
+                library.collect({"case": code, "kind": "dataset"})
+            self.assertEqual(fetch.call_args_list[1].args, ("Crossref", "metro ridership", 6))
+            self.assertEqual(fetch.call_args_list[2].args, ("Zenodo", "metro ridership", 6))
+            paper, = library.list(code)["articles"]
+            dataset, = library.list(code, "dataset")["articles"]
+            old, = library.list("MED")["articles"]
+            self.assertTrue(library.save_to_topic(old["id"], code)["added"])
+            self.assertFalse(library.save_to_topic(old["id"], code)["added"])
+            self.assertTrue(library.save_to_topic(dataset["id"], second)["added"])
+            self.assertFalse(library.has_record(code, dataset["id"], "article"))
+
+            renamed = library.save_topic({"code": code, "label": "城市轨道交通", "query": "metro passenger flow"})
+            self.assertEqual(renamed["code"], code)
+            reopened = LiteratureStore(WorkspaceStore(store.path))
+            self.assertEqual(reopened.topics()[0], renamed)
+            self.assertEqual(reopened.list(code)["default_query"], "metro passenger flow")
+            self.assertEqual(reopened.list("MED")["total"], 1)
+            self.assertEqual(reopened.export(code)["case"], code)
+            self.assertTrue(reopened.has_record(code, paper["id"], "article"))
+            self.assertTrue(reopened.has_record(second, dataset["id"], "dataset"))
+            with self.assertRaisesRegex(WorkspaceError, "同名"):
+                reopened.save_topic({"label": "城市轨道交通"})
+
+
 class RelatedTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

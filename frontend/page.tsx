@@ -364,10 +364,20 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
                 <Label><input type="radio" name="literature-kind" value="dataset" /><span>公开数据集</span></Label>
               </div>
             </fieldset>
-            <Label className="sr-only" htmlFor="literature-case">研究案例</Label>
+            <Label className="sr-only" htmlFor="literature-case">研究主题</Label>
             <select id="literature-case" />
+            <Button variant="outline" id="literature-new-topic" className="secondary-button" type="button" aria-controls="literature-topic-form" aria-expanded="false">新建主题</Button>
+            <Button variant="ghost" id="literature-edit-topic" className="secondary-button" type="button" aria-controls="literature-topic-form" aria-expanded="false" hidden>编辑主题</Button>
             <a id="literature-export" className="file-action" hidden>导出原始记录</a>
           </div>
+          <form id="literature-topic-form" className="literature-form" hidden>
+            <div><Label htmlFor="literature-topic-name">主题名称</Label><Input id="literature-topic-name" maxLength={60} autoComplete="off" required /></div>
+            <div><Label htmlFor="literature-topic-query">默认检索词（选填）</Label><Input id="literature-topic-query" maxLength={180} placeholder="例如 metro ridership forecasting" autoComplete="off" /></div>
+            <div className="literature-topic-actions">
+              <Button variant="default" id="literature-topic-save" className="primary-button" type="submit">创建主题</Button>
+              <Button variant="outline" id="literature-topic-cancel" className="secondary-button" type="button">取消</Button>
+            </div>
+          </form>
           <details id="literature-capture" className="literature-capture">
             <summary>采集公开资料</summary>
             <form id="literature-form" className="literature-form">
@@ -412,6 +422,10 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
             </Button>
           </div>
         </header>
+        <div className="candidate-topic-filter">
+          <Label htmlFor="candidate-topic-filter">研究主题</Label>
+          <select id="candidate-topic-filter"></select>
+        </div>
         <div id="candidates-list" className="candidates-list" aria-label="待核对条目列表"></div>
         <section id="candidate-versions" className="candidate-versions" hidden>
           <div className="candidate-versions-head">
@@ -426,24 +440,22 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
         <header className="dialog-header">
           <div className="file-dialog-heading">
             <h2 id="knowledge-title">知识库</h2>
-            <p id="knowledge-meta" className="file-list-hint">原始知识库 + 工作台覆盖层</p>
+            <p id="knowledge-meta" className="file-list-hint" role="status"></p>
           </div>
           <Button variant="outline" id="knowledge-close" className="utility-button icon-only" type="button" aria-label="关闭知识库">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
           </Button>
         </header>
         <div className="knowledge-tools">
-          <div><Label htmlFor="knowledge-case">案例</Label><select id="knowledge-case"></select></div>
+          <div><Label htmlFor="knowledge-case">研究主题</Label><select id="knowledge-case"></select></div>
           <div><Label htmlFor="knowledge-filter">筛选</Label><Input id="knowledge-filter" maxLength={80} autoComplete="off" placeholder="按编号、方法或概念筛选" /></div>
           <Label className="knowledge-toggle"><input id="knowledge-show-inactive" type="checkbox" />显示停用</Label>
         </div>
-        <section aria-labelledby="knowledge-coverage-heading" aria-describedby="knowledge-coverage-help">
-          <div className="coverage-heading">
-            <h3 id="knowledge-coverage-heading">知识覆盖</h3>
-            <p id="knowledge-coverage-help">条目数 / 目标数 · 点选任务查看支撑条目</p>
-          </div>
+        <details id="knowledge-coverage-panel" className="knowledge-coverage-panel">
+          <summary>知识覆盖</summary>
+          <p className="knowledge-coverage-help">内置案例 · 条目数 / 目标数 · 点选任务筛选条目</p>
           <div id="knowledge-coverage" className="coverage-summary"></div>
-        </section>
+        </details>
         <div id="knowledge-task-filter" className="coverage-selection" hidden>
           <p id="knowledge-task-status" role="status"></p>
           <Button variant="ghost" id="knowledge-clear-task" className="file-action" type="button">清除任务筛选</Button>
@@ -582,7 +594,7 @@ export function Workbench({ brandDefinitions }: { brandDefinitions: string }) {
           </Button>
         </header>
         <div className="bulk-import-tools">
-          <div><Label htmlFor="bulk-import-case">研究案例</Label><select id="bulk-import-case"></select></div>
+          <div><Label htmlFor="bulk-import-case">研究主题</Label><select id="bulk-import-case"></select></div>
           <div><Label htmlFor="bulk-import-type">原始数据类型</Label><select id="bulk-import-type">
             <option value="document">方法文档</option>
             <option value="article">文献</option>

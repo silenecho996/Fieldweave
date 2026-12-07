@@ -8,22 +8,25 @@ const bulkImportGenerate = byId("bulk-import-generate");
 const bulkImportMessage = byId("bulk-import-message");
 const bulkImportList = byId("bulk-import-list");
 const bulkImportOpenCandidates = byId("bulk-import-open-candidates");
+const bulkImportResults = element("section", "bulk-import-results");
+bulkImportOpenCandidates.after(bulkImportResults);
 let bulkImportItems = [];
 let bulkImportBusy = false;
+let bulkImportLoad = 0;
+let bulkImportCandidates = new Map();
 
 function fillBulkImportCases() {
-  const previous = bulkImportCase.value;
-  bulkImportCase.replaceChildren(...cases.map((item) => {
-    const option = element("option", "", item.label);
-    option.value = item.code;
-    return option;
-  }));
-  if (previous && cases.some((item) => item.code === previous)) {
-    bulkImportCase.value = previous;
-  } else {
-    bulkImportCase.value = cases.some((item) => item.code === active.case_code)
-      ? active.case_code : (cases[0]?.code || "");
+  const current = bulkImportCase.value || lastLiteratureCase || active.case_code;
+  if (bulkImportType.value === "document") {
+    bulkImportCase.replaceChildren(...cases.map((item) => {
+      const option = element("option", "", item.label);
+      option.value = item.code;
+      return option;
+    }));
+    bulkImportCase.value = cases.some((item) => item.code === current) ? current : cases[0]?.code;
+    return;
   }
+  fillLiteratureTopicSelect(bulkImportCase, current);
 }
 
 function bulkImportChecked() {
@@ -31,16 +34,17 @@ function bulkImportChecked() {
     .map((box) => box.dataset.id);
 }
 
-function updateBulkImportSelection() {
+function updateBulkImportSelection(showCount = true) {
   const count = bulkImportChecked().length;
   const total = bulkImportItems.length;
   bulkImportGenerate.disabled = bulkImportBusy || count === 0;
-  if (total) {
-    bulkImportMessage.textContent = `已选择 ${count} / ${total} 条原始记录`;
+  if (total && showCount) {
+    bulkImportMessage.textContent = `已选择 ${count} / ${total} 条原始记录`
+      + (count > 10 ? " · 本批处理前 10 条" : "");
   }
 }
 
-function renderBulkImportItems() {
+function renderBulkImportItems(checked = []) {
   if (!bulkImportItems.length) {
     const message = bulkImportType.value === "document"
       ? "这个案例还没有方法文档，请先在「方法文档」中采集"
@@ -58,10 +62,13 @@ function renderBulkImportItems() {
     checkbox.type = "checkbox";
     checkbox.dataset.id = item.id;
     const main = element("span", "bulk-import-main");
-    main.append(
-      element("strong", "", item.title),
-      element("small", "", item.meta),
-    );
+    checkbox.checked = checked.includes(item.id);
+    main.append(element("strong", "", item.title), element("small", "", item.meta));
+    const candidates = bulkImportCandidates.get(item.id) || [];
+    if (candidates.length) {
+      main.append(element("small", "", `已有 ${candidates.length} 条候选 · `
+        + candidates.map((candidate) => `${candidate.method}（${candidateStatusText(candidate)}）`).join("、")));
+    }
     row.append(checkbox, main);
     return row;
   }));
@@ -69,16 +76,27 @@ function renderBulkImportItems() {
 }
 
 async function loadBulkImportItems() {
+  const loading = ++bulkImportLoad;
   const caseCode = bulkImportCase.value;
   const type = bulkImportType.value;
+  bulkImportResults.replaceChildren();
   bulkImportMessage.textContent = "正在读取原始数据…";
   bulkImportList.replaceChildren(element("p", "file-empty", "正在读取…"));
   bulkImportGenerate.disabled = true;
+  bulkImportSelectAll.disabled = true;
   try {
     const path = type === "document"
       ? "/api/method-docs?case=" + encodeURIComponent(caseCode)
       : "/api/literature?case=" + encodeURIComponent(caseCode) + "&kind=article";
-    const data = await request(path);
+    const [data, review] = await Promise.all([request(path), request("/api/workspace/candidates")]);
+    if (loading !== bulkImportLoad) return;
+    bulkImportCandidates = new Map();
+    for (const candidate of review.candidates) {
+      if (candidate.case_code !== caseCode) continue;
+      const matches = bulkImportCandidates.get(candidate.article_id) || [];
+      matches.push(candidate);
+      bulkImportCandidates.set(candidate.article_id, matches);
+    }
     bulkImportItems = type === "document"
       ? (data.documents || []).map((item) => ({
         id: item.id, title: item.title,
@@ -90,6 +108,7 @@ async function loadBulkImportItems() {
       }));
     renderBulkImportItems();
   } catch (error) {
+    if (loading !== bulkImportLoad) return;
     bulkImportItems = [];
     bulkImportMessage.textContent = error.message;
     bulkImportList.replaceChildren(element("p", "file-empty", error.message));
@@ -103,7 +122,8 @@ function setBulkImportBusy(value) {
   bulkImportSelectAll.disabled = value;
   bulkImportGenerate.disabled = value;
   bulkImportGenerate.textContent = value ? "正在生成…" : "生成候选条目";
-  if (!value) updateBulkImportSelection();
+  for (const box of bulkImportList.querySelectorAll("input[type=checkbox]")) box.disabled = value;
+  if (!value) updateBulkImportSelection(false);
 }
 
 async function generateBulkCandidates() {
@@ -118,7 +138,8 @@ async function generateBulkCandidates() {
     return;
   }
   const ids = selected.slice(0, 10);
-  const limited = selected.length > ids.length;
+  const remaining = new Set(selected);
+  bulkImportResults.replaceChildren(element("h3", "", "本批结果"));
   setBulkImportBusy(true);
   let created = 0;
   let skipped = 0;
@@ -126,7 +147,10 @@ async function generateBulkCandidates() {
   try {
     for (const [index, id] of ids.entries()) {
       bulkImportMessage.textContent =
-        `正在生成候选 ${index + 1}/${ids.length}，可能需要几十秒…`;
+        `正在处理第 ${index + 1} 条原始记录 · 本批共 ${ids.length} 条`;
+      const item = bulkImportItems.find((source) => source.id === id);
+      const row = element("p", "file-meta");
+      row.append(element("strong", "", item.title), document.createElement("br"));
       try {
         const result = await request(
           bulkImportType.value === "document"
@@ -136,36 +160,58 @@ async function generateBulkCandidates() {
         );
         created += result.created.length;
         skipped += result.skipped.length;
+        const names = result.created.map((candidate) => candidate.method);
+        row.append(names.length ? `新增 ${names.length} 条 · ${names.join("、")}` : "本篇未新增候选");
+        if (result.skipped.length) row.append(` · 跳过重复 · ${result.skipped.join("、")}`);
+        bulkImportCandidates.set(id, [...result.created, ...(bulkImportCandidates.get(id) || [])]);
+        remaining.delete(id);
       } catch (error) {
         failed += 1;
+        row.append(`处理失败 · ${error.message}`);
         if (error.message.includes("配置模型")) {
-          bulkImportMessage.textContent = error.message;
-          return;
+          bulkImportResults.append(row);
+          break;
         }
       }
+      bulkImportResults.append(row);
     }
+    renderBulkImportItems([...remaining]);
     bulkImportMessage.textContent =
       `生成完成：新增 ${created} 条，跳过重复 ${skipped} 条`
       + (failed ? `，失败 ${failed} 条` : "")
-      + (limited ? "，本次只处理前 10 条" : "");
+      + (remaining.size ? `。仍勾选 ${remaining.size} 条，可继续处理` : "");
     if (created) note("候选条目已生成，请在待核对条目中审核", "success");
   } finally {
     setBulkImportBusy(false);
   }
 }
 
-function openBulkImport() {
+async function openBulkImport() {
   if (!ready || busy) return;
-  fillBulkImportCases();
   if (!bulkImportDialog.open) bulkImportDialog.showModal();
   bulkImportOpenCandidates.disabled = false;
+  if (bulkImportBusy) return;
+  try {
+    await loadLiteratureTopics();
+  } catch (error) {
+    bulkImportMessage.textContent = error.message;
+    return;
+  }
+  if (!bulkImportDialog.open || bulkImportBusy) return;
+  if (!bulkImportCase.value && literatureTopics.some((item) => item.code === lastLiteratureCase)) {
+    bulkImportType.value = "article";
+  }
+  fillBulkImportCases();
   loadBulkImportItems();
 }
 
 byId("show-bulk-import").addEventListener("click", openBulkImport);
 byId("bulk-import-close").addEventListener("click", () => bulkImportDialog.close());
 bulkImportCase.addEventListener("change", loadBulkImportItems);
-bulkImportType.addEventListener("change", loadBulkImportItems);
+bulkImportType.addEventListener("change", () => {
+  fillBulkImportCases();
+  loadBulkImportItems();
+});
 bulkImportList.addEventListener("change", (event) => {
   if (event.target.matches("input[type=checkbox]")) updateBulkImportSelection();
 });
@@ -178,5 +224,5 @@ bulkImportSelectAll.addEventListener("click", () => {
 bulkImportGenerate.addEventListener("click", generateBulkCandidates);
 bulkImportOpenCandidates.addEventListener("click", () => {
   bulkImportDialog.close();
-  openCandidates();
+  openCandidates(bulkImportCase.value);
 });

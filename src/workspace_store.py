@@ -1091,6 +1091,21 @@ class WorkspaceStore:
                 f"SELECT {CANDIDATE_FIELDS} FROM knowledge_candidates WHERE id=?", (candidate_id,),
             ).fetchone())
 
+    def approve_pending_candidates(self, candidate_ids):
+        if not isinstance(candidate_ids, list) or not candidate_ids:
+            raise WorkspaceError(400, "请选择要通过的待核对条目。")
+        ids = set(map(normalize_optional_id, candidate_ids))
+        if None in ids:
+            raise WorkspaceError(400, "待核对条目编号不正确。")
+        reviewed_at = time_ns()
+        with self.connect(write=True) as db:
+            cursor = db.executemany(
+                "UPDATE knowledge_candidates SET status='approved', reviewed_at=?"
+                " WHERE id=? AND status='pending' AND merged_entry_id IS NULL",
+                ((reviewed_at, item_id) for item_id in ids),
+            )
+            return cursor.rowcount
+
     def approved_candidates(self):
         with self.connect() as db:
             return [self.candidate_view(row) for row in db.execute(

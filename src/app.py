@@ -19,12 +19,12 @@ import webbrowser
 from ask import SYSTEM_MESSAGE, grounded_content
 from concept_notes import alignment_detail, concept_evidence_passages
 from knowledge import (
-    CASE_PRESETS, CONSTRAINT_CHANGE, COVERAGE, PAPER_LINKS, align_concepts, case_catalog, coverage_report,
-    dialogue_scope, prior_answer, recommend, reference,
+    BASIS_FOLLOW_UP, CASE_PRESETS, CONSTRAINT_CHANGE, COVERAGE, PAPER_LINKS, align_concepts, case_catalog, coverage_report,
+    dialogue_scope, prior_answer, recommend, reference, result_names_in,
 )
 from external_search import graph_application_passage, graph_application_request, search_external_literature
 from evidence_check import review_answer, review_guidance, verify_claims
-from literature import CASES, LiteratureStore
+from literature import LiteratureStore
 from method_docs import crawl_source, source_list as method_doc_sources
 from method_notes import method_note, unet_partial_annotation_guidance
 from model_providers import PROVIDERS, ModelError, ModelOutputLimit, ModelSettings, generate
@@ -92,6 +92,7 @@ METHOD_ANSWER_STRUCTURE = (
     "最后写主要局限，说明在什么条件下考虑哪个备选，以及它实际解决了什么问题。"
     "每节通常写一小段，起步步骤可以分点。回答详略按问题和证据量调整。只追问某一方面时，优先充分回答该方面。"
     "证据没给出步骤、参数、结果或备选时，指出缺失的信息，不补造。工作台附注是方法解释和起步建议，不是文献实验结果。"
+    "说明同一判断一次即可。同一条目支持同一段时，只在该段末尾引用一次。"
 )
 APPLIED_ANSWER_PROMPT = (
     "\n先回应用户的实际研究目标和给定数据。点明哪些对象、时间范围、数据粒度或约束影响选择，"
@@ -110,6 +111,10 @@ FOLLOW_UP_ANSWER_PROMPT = (
     "有两种合理解释时，按不同条件说明下一步。只有确实影响判断时才追问一个关键细节。"
 )
 GUIDANCE_MARKER = "[[起步建议]]"
+TEST_THRESHOLD_TUNING = re.compile(
+    r"(?<!不)(?<!别)(?<!勿)(?<!能)(?<!要)(?<!可)(?<!得)(?:用|在)(?:独立|最终|留出的?)?"
+    r"测试(?:集|样本|数据|期)(?:上)?(?:来|先)?(?:选择?|调(?:整|节)?)(?:最优)?阈值"
+)
 GUIDANCE_RULES = (
     "起步建议以当前问题和对话中的用户条件为准。写一段直接判断和最多三个具体行动或条件分支。"
     "只给可执行的数据核对、分析、基线或验证建议，允许从用户给定数字得到的可复算推导。"
@@ -120,7 +125,7 @@ GUIDANCE_RULES = (
 )
 GUIDANCE_FORMAT = (
     "\n如果当前问题需要实施建议，先写可以从给定资料核对的判断和相应引用，"
-    f"再单独一行写 {GUIDANCE_MARKER}，下一行起只写实施建议。"
+    f"再单独一行写 {GUIDANCE_MARKER}，下一行起只写与当前数据有关、正文尚未覆盖的实施建议。"
     "没有可核对的判断时，直接从该标记开始。" + GUIDANCE_RULES
 )
 GUIDANCE_CLAIM = re.compile(
@@ -393,8 +398,9 @@ def cached_entries(path, workspace=None):
     return list(base) + overlay
 
 
-def merge_approved_candidates(entries, workspace):
-    candidates = workspace.approved_candidates()
+def merge_approved_candidates(entries, workspace, case_code=None):
+    candidates = [item for item in workspace.approved_candidates()
+                  if case_code is None or item["case_code"] == case_code]
     if not candidates:
         raise RequestError(400, "没有已通过的条目可以合并。")
     used = {entry["entry_id"] for entry in entries}
@@ -943,7 +949,7 @@ def model_answer(question, mode, results, hits, profile, recent, retrieval_query
 
 
 def adaptive_knowledge_reply(result, question, profile, recent, evidence, retrieval_query, task,
-                             claim_verifier, guidance_verifier, *, changed_conditions=False):
+                             claim_verifier, guidance_verifier, *, follow_up=False, changed_conditions=False):
     grounded, guidance = split_guidance(result.get("answer", "")) if guidance_verifier else (result.get("answer", ""), "")
     result["answer"] = grounded
     history = conversation_context(recent)
@@ -960,13 +966,30 @@ def adaptive_knowledge_reply(result, question, profile, recent, evidence, retrie
             guidance = ""
     if (guidance_verifier and 12 <= len(guidance) <= 3600 and GUIDANCE_MARKER not in guidance and not citation_ids(guidance)
             and not GUIDANCE_CLAIM.search(guidance) and answer_respects_geometry(question, guidance)
-            and answer_respects_annotation_inputs(question, guidance)):
+            and not TEST_THRESHOLD_TUNING.search(guidance) and answer_respects_annotation_inputs(question, guidance)):
         try:
             if guidance_verifier(question, guidance, history) is True:
                 result["guidance"] = guidance
         except (ModelError, ValueError, TypeError, RecursionError):
             pass
+    if (not result["answer"] and result.get("guidance") and not follow_up
+            and result["mode"] == "method" and result["results"]):
+        methods = result["results"]
+        method = (result_names_in(question, methods) or result_names_in(result["guidance"], methods) or methods)[0]
+        definition = method.get("definition")
+        rationale = method.get("rationale")
+        if definition and rationale:
+            result["answer"] = (
+                f"### {method['method']}\n\n{definition}\n\n"
+                f"**推荐依据**　{rationale} [{method['entry_id']}]"
+            )
+            result["notice"] = "方法说明来自本地知识库。下方的实施建议结合本题条件整理。"
     if not result["answer"] and (changed_conditions or guidance_verifier):
+        has_curated_method = (result["mode"] == "method" and result["results"]
+                              and result["results"][0].get("definition"))
+        if not follow_up and (result.get("alignment_detail") or has_curated_method):
+            result["notice"] = "模型正文未保留，已显示知识库中可核对的说明。"
+            return result
         result["background_only"] = True
         if result.get("guidance"):
             result["notice"] = "实施建议按你的研究条件整理，需结合数据验证。相关资料可在下方查看。"
@@ -1160,6 +1183,34 @@ def requested_paper_count(question):
 
 def limit_requested_papers(question, sources):
     return sources[:requested_paper_count(question)]
+
+
+def previous_bibliography(question, previous_question, previous, turns_back):
+    cited = citation_ids(previous.get("answer") or "")
+    results = previous.get("results") or []
+    if not cited and previous.get("mode") == "method" and results:
+        recommended = result_names_in(previous.get("guidance") or "", results)
+        method = (recommended or result_names_in(previous_question, results) or results)[0]
+        cited = {method["entry_id"]}
+    references = [ref for ref in previous.get("references", [])
+                  if ref["entry_id"] in cited and ref.get("links")]
+    if not references:
+        return None
+    requested = requested_paper_count(question)
+    if requested and len({url for ref in references for url in ref["links"]}) < requested:
+        return None
+    references = references[:requested or 3]
+    ref_ids = {ref["entry_id"] for ref in references}
+    lines = ["这些本地资料可以用来核对上一轮的建议。点击编号可查看原文。"]
+    for item in results:
+        if item.get("entry_id") in ref_ids and item.get("rationale"):
+            lines.append(f"- **{item['method']}**　{item['rationale']} [{item['entry_id']}]")
+    displayed = citation_ids("\n".join(lines))
+    lines.extend(f"- [{ref['entry_id']}]" for ref in references if ref["entry_id"] not in displayed)
+    return {"mode": previous["mode"], "retrieval_case": previous.get("retrieval_case"), "source": "local",
+            "kind": "knowledge", "answer": "\n\n".join(lines), "notice": "", "thinking": "",
+            "results": [item for item in results if item.get("entry_id") in ref_ids], "references": references,
+            "context": answer_context("knowledge", turns_back, [ref["entry_id"] for ref in references])}
 
 
 def per_paper_answer(question, profile, external):
@@ -1395,6 +1446,11 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
                          and (asks_for_papers or public_request))
     paper_list = asks_for_papers and not (paper_details or PAPER_SYNTHESIS.search(source_text))
     public_request = public_request or asks_for_papers
+    basis_follow_up = bool(anchor and wants_sources and BASIS_FOLLOW_UP.fullmatch(source_text.strip()))
+    if basis_follow_up and not (find_public or prefer_recent or year_range or more_sources or paper_details):
+        if bibliography := previous_bibliography(question, anchor[1].get("question", ""), previous, turns_back):
+            return bibliography
+    public_request = public_request or basis_follow_up
     evidence_required = bool(public_request or citation_ids(source_text) or EXPLICIT_SOURCE_REQUIREMENT.search(source_text))
     linked_questions = [turn["question"] for turn in study_history(recent, anchor)]
     screening_revision = (anchor and (GROUP_SHIFT.search(question) or TWO_GROUPS.search(question))
@@ -1537,7 +1593,11 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
             external = {"sources": previous_sources}
         elif external_fetcher is not None:
             external_query = retrieval_query
-            if previous_sources and anchor and (not scope or scope.turns_back):
+            if basis_follow_up and not previous_sources:
+                topic = anchor[1].get("question", "")
+                methods = " ".join(item.get("method", "") for item in previous.get("results", [])[:2])
+                external_query = "\n".join(filter(None, (topic, methods, "学术论文")))
+            elif previous_sources and anchor and (not scope or scope.turns_back):
                 titles = " ".join(item["title"] for item in previous_sources[:2])[:220]
                 external_query = f"{titles}\n{question}"
             if paper_details and not graph_application_request(external_query):
@@ -1662,7 +1722,8 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
             if item["id"] in explanations:
                 item["text"] += "\n" + "\n".join(explanations[item["id"]])
     return adaptive_knowledge_reply(result, question, profile, recent, evidence, retrieval_query, task,
-                                    claim_verifier, advice_verifier, changed_conditions=changed_conditions)
+                                    claim_verifier, advice_verifier, follow_up=follow_up,
+                                    changed_conditions=changed_conditions)
 
 
 class ResearchHandler(BaseHTTPRequestHandler):
@@ -1869,7 +1930,18 @@ class ResearchHandler(BaseHTTPRequestHandler):
             self.send_json({"candidates": workspace.candidates()})
             return
         if self.command == "POST" and path == "/api/workspace/candidates":
-            self.send_json({"candidate": workspace.candidate(self.read_json())}, 201)
+            payload = self.read_json()
+            case_code = payload.get("case_code") if isinstance(payload, dict) else None
+            if isinstance(case_code, str) and case_code.startswith("TOP"):
+                article_id = normalize_optional_id(payload.get("article_id"))
+                if self.literature is None or not self.literature.has_record(case_code, article_id, "article"):
+                    raise RequestError(400, "这篇文献不在所选主题中。")
+            self.send_json({"candidate": workspace.candidate(payload)}, 201)
+            return
+        if self.command == "POST" and path == "/api/workspace/candidates/approve-pending":
+            payload = self.read_json(MAX_CHAT_BODY)
+            ids = payload.get("ids") if isinstance(payload, dict) else None
+            self.send_json({"approved": workspace.approve_pending_candidates(ids)})
             return
         if self.command == "GET" and path == "/api/workspace/candidates/export":
             data = json.dumps(workspace.export_candidates(), ensure_ascii=False, indent=2).encode("utf-8")
@@ -1896,8 +1968,12 @@ class ResearchHandler(BaseHTTPRequestHandler):
             })
             return
         if self.command == "POST" and path == "/api/workspace/knowledge/merge":
+            payload = self.read_json()
+            case_code = payload.get("case") if isinstance(payload, dict) else None
+            if case_code is not None and (not isinstance(case_code, str) or not case_code):
+                raise RequestError(400, "请选择有效的研究主题。")
             entries = cached_entries(self.db_path, workspace)
-            result = merge_approved_candidates(entries, workspace)
+            result = merge_approved_candidates(entries, workspace, case_code)
             result["total"] = len(entries) + result["merged"]
             self.send_json(result)
             return
@@ -2028,6 +2104,19 @@ class ResearchHandler(BaseHTTPRequestHandler):
         library = self.literature
         if library is None:
             raise RequestError(503, "本地工作台尚未启用文献库")
+        if path == "/api/literature/topics":
+            if self.command == "GET":
+                self.send_json({"topics": library.topics()})
+                return
+            if self.command == "POST":
+                self.send_json({"topic": library.save_topic(self.read_json())})
+                return
+        if self.command == "POST" and path == "/api/literature/topics/save-record":
+            payload = self.read_json()
+            if not isinstance(payload, dict):
+                raise RequestError(400, "请选择要保存的资料和主题。")
+            self.send_json(library.save_to_topic(normalize_optional_id(payload.get("article_id")), payload.get("code")))
+            return
         if self.command == "POST" and path == "/api/literature/collect":
             self.send_json(library.collect(self.read_json()))
             return
@@ -2076,13 +2165,11 @@ class ResearchHandler(BaseHTTPRequestHandler):
             if self.command == "POST" and action == "candidates":
                 payload = self.read_json()
                 case_code = payload.get("case") if isinstance(payload, dict) else None
-                if case_code not in CASES:
-                    raise RequestError(400, "请选择正确的文献案例。")
                 profile = self.settings.snapshot()
                 if profile is None:
                     raise RequestError(400, "请先在 API 设置中配置模型。")
-                if not any(item["id"] == article_id for item in library.list(case_code)["articles"]):
-                    raise RequestError(400, "这篇文献不在所选案例中。")
+                if not library.has_record(case_code, article_id, "article"):
+                    raise RequestError(400, "这篇文献不在所选主题中。")
                 article = library.article(article_id)
                 self.send_json(generate_literature_candidates(
                     article, case_code, profile, self.workspace,
@@ -2150,7 +2237,8 @@ class ResearchHandler(BaseHTTPRequestHandler):
                     self.send_payload(asset.read_bytes(), "text/javascript; charset=utf-8")
                     return
             if self.command == "GET" and path == "/api/cases":
-                cases = case_catalog(cached_entries(self.db_path, self.workspace))
+                entries = cached_entries(self.db_path, self.workspace)
+                cases = case_catalog(entry for entry in entries if entry["case_code"] in CASE_PRESETS)
                 self.send_json({
                     "cases": cases,
                     "paper_links": PAPER_LINKS,
@@ -2173,6 +2261,8 @@ class ResearchHandler(BaseHTTPRequestHandler):
                 base = cached_entries(self.db_path)
                 overlay = self.workspace.knowledge_entries(include_inactive=True) if self.workspace else []
                 names = {entry["case_code"]: entry["case_name"] for entry in base}
+                if self.literature is not None:
+                    names.update((topic["code"], topic["label"]) for topic in self.literature.topics())
                 fields = ("entry_id", "case_code", "case_name", "scenario", "concept",
                           "method", "rationale", "conditions", "limitations", "evidence",
                           "source_row")

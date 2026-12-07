@@ -13,11 +13,25 @@ const literatureDetail = byId("literature-detail");
 const literatureExport = byId("literature-export");
 const literatureExpand = byId("expand-literature");
 const literatureGenerate = byId("generate-candidates");
+const literatureTopicForm = byId("literature-topic-form");
+const literatureNewTopic = byId("literature-new-topic");
+const literatureEditTopic = byId("literature-edit-topic");
+const literatureTopicName = byId("literature-topic-name");
+const literatureTopicQuery = byId("literature-topic-query");
+const literatureTopicSave = byId("literature-topic-save");
 const candidateDialog = byId("candidate-dialog");
 const candidateForm = byId("candidate-form");
 const candidatesDialog = byId("candidates-dialog");
 const candidatesList = byId("candidates-list");
 const candidatesHint = byId("candidates-hint");
+const candidateTopicFilter = byId("candidate-topic-filter");
+let pendingCandidateIds = [];
+let candidateItems = [];
+let literatureTopics = [];
+let editingLiteratureTopic = null;
+let savingLiteratureTopic = false;
+let literatureOpenRevision = 0;
+let lastLiteratureCase = "";
 let literatureRevision = 0;
 let literatureSelection = "";
 let literatureDetailRevision = 0;
@@ -28,6 +42,83 @@ let literatureLoadingMore = false;
 let literatureFilterTimer;
 let appliedLiteratureFilter = "";
 const LITERATURE_PAGE_SIZE = 30;
+
+async function loadLiteratureTopics() {
+  const data = await request("/api/literature/topics");
+  literatureTopics = data.topics;
+}
+
+function fillLiteratureTopicSelect(select, current, { customOnly = false, all = "", exclude = "" } = {}) {
+  const option = (item) => {
+    const node = element("option", "", item.label);
+    node.value = item.code;
+    return node;
+  };
+  const options = all ? [option({ code: "", label: all })] : [];
+  if (!customOnly) options.push(...cases.map(option));
+  const topics = literatureTopics.filter((item) => item.code !== exclude);
+  if (topics.length) {
+    const group = element("optgroup", "");
+    group.label = "自定义主题";
+    group.append(...topics.map(option));
+    options.push(group);
+  }
+  select.replaceChildren(...options);
+  select.value = current;
+  if (select.selectedIndex === -1 && options.length) select.selectedIndex = 0;
+}
+
+function updateLiteratureTopicControls() {
+  const locked = collectingLiterature || savingLiteratureTopic;
+  literatureNewTopic.disabled = locked;
+  literatureEditTopic.disabled = locked;
+  literatureEditTopic.hidden = !literatureTopics.some((item) => item.code === literatureCase.value);
+}
+
+function showLiteratureTopicForm(topic = null, visible = true) {
+  editingLiteratureTopic = visible ? topic : null;
+  literatureTopicForm.hidden = !visible;
+  literatureNewTopic.setAttribute("aria-expanded", String(visible && !topic));
+  literatureEditTopic.setAttribute("aria-expanded", String(visible && Boolean(topic)));
+  if (visible) {
+    literatureTopicName.value = topic?.label || "";
+    literatureTopicQuery.value = topic?.query || "";
+    literatureTopicSave.textContent = topic ? "保存主题" : "创建主题";
+    literatureTopicName.focus();
+  }
+}
+
+function literatureTopicDestination(article) {
+  const current = literatureCase.value;
+  if (!literatureTopics.some((item) => item.code !== current)) return null;
+  const form = element("form", "literature-topic-file");
+  const select = element("select", "");
+  select.setAttribute("aria-label", "保存到哪个主题");
+  fillLiteratureTopicSelect(select, "", { customOnly: true, all: "选择主题", exclude: current });
+  const save = element("button", "secondary-button", "保存到主题");
+  save.type = "submit";
+  save.disabled = true;
+  const status = element("span", "file-meta");
+  status.setAttribute("role", "status");
+  select.addEventListener("change", () => { save.disabled = !select.value; status.textContent = ""; });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (save.disabled || !select.value) return;
+    const code = select.value;
+    const label = select.selectedOptions[0].textContent;
+    select.disabled = save.disabled = true;
+    try {
+      const result = await request("/api/literature/topics/save-record", { code, article_id: article.id });
+      status.textContent = result.added ? `已保存到「${label}」` : `「${label}」已有这条资料`;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      select.disabled = save.disabled = false;
+    }
+  });
+  form.append(select, save, status);
+  return form;
+}
 
 function articleLink(url, label) {
   if (typeof url !== "string" || !url.startsWith("https://")) return null;
@@ -131,6 +222,8 @@ function articleDetails(article) {
   if (topics) literatureDetail.append(topics);
   if (article.authors) literatureDetail.append(element("p", "file-meta", article.authors));
   literatureDetail.append(links, summary);
+  const topicDestination = literatureTopicDestination(article);
+  if (topicDestination) literatureDetail.append(topicDestination);
   if (dataset) {
     literatureDetail.append(datasetFiles(article));
     return;
@@ -368,8 +461,8 @@ async function refreshLiterature({ message, selection = "", keepSelection = fals
     literatureGenerate.disabled = collectingLiterature || dataset || !data.total;
     if (!data.articles.length) {
       const emptyText = appliedLiteratureFilter
-        ? "这个案例下没有匹配项，试试更短的关键词"
-        : "这个案例暂未入库资料，可展开「采集公开资料」添加";
+        ? "这个主题下没有匹配项，试试更短的关键词"
+        : "这个主题还没有资料，可展开「采集公开资料」添加";
       literatureList.append(element("p", "file-empty", emptyText));
     }
     appendLiteratureRows(data.articles);
@@ -383,27 +476,72 @@ async function refreshLiterature({ message, selection = "", keepSelection = fals
   }
 }
 
-function openLiterature(caseCode = active.case_code, selection = "") {
-  literatureCase.replaceChildren(...cases.map((item) => {
-    const option = element("option", "", item.label);
-    option.value = item.code;
-    return option;
-  }));
-  literatureCase.value = caseCode;
-  if (!literatureCase.value) literatureCase.selectedIndex = 0;
+async function openLiterature(caseCode = lastLiteratureCase || active.case_code, selection = "") {
+  const opening = ++literatureOpenRevision;
+  if (!literatureDialog.open) literatureDialog.showModal();
+  if (collectingLiterature || savingLiteratureTopic) return;
+  const focusFrom = document.activeElement;
+  showLiteratureTopicForm(null, false);
+  literatureMessage.textContent = "";
+  try {
+    await loadLiteratureTopics();
+  } catch (error) {
+    if (opening === literatureOpenRevision) literatureMessage.textContent = error.message;
+  }
+  if (opening !== literatureOpenRevision || !literatureDialog.open) return;
+  fillLiteratureTopicSelect(literatureCase, caseCode);
+  lastLiteratureCase = literatureCase.value;
+  updateLiteratureTopicControls();
   literatureQuery.value = "";
   literatureFilter.value = "";
-  if (!collectingLiterature) literatureMessage.textContent = "";
   if (selection) literatureKinds.querySelector('[value="article"]').checked = true;
-  if (!literatureDialog.open) literatureDialog.showModal();
-  const focusFrom = document.activeElement;
   if (!selection) literatureFilter.focus({ preventScroll: true });
   refreshLiterature({ selection, focusFrom });
 }
 
 byId("show-literature").addEventListener("click", () => openLiterature());
 byId("literature-close").addEventListener("click", () => literatureDialog.close());
+literatureNewTopic.addEventListener("click", () => showLiteratureTopicForm());
+literatureEditTopic.addEventListener("click", () => {
+  const topic = literatureTopics.find((item) => item.code === literatureCase.value);
+  if (topic) showLiteratureTopicForm(topic);
+});
+byId("literature-topic-cancel").addEventListener("click", () => {
+  const button = editingLiteratureTopic ? literatureEditTopic : literatureNewTopic;
+  showLiteratureTopicForm(null, false);
+  button.focus();
+});
+literatureTopicForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (savingLiteratureTopic || collectingLiterature) return;
+  const mode = editingLiteratureTopic ? "已保存主题" : "已创建主题";
+  savingLiteratureTopic = literatureTopicSave.disabled = literatureCase.disabled = true;
+  updateLiteratureTopicControls();
+  try {
+    const { topic } = await request("/api/literature/topics", {
+      code: editingLiteratureTopic?.code, label: literatureTopicName.value, query: literatureTopicQuery.value,
+    });
+    const index = literatureTopics.findIndex((item) => item.code === topic.code);
+    if (index < 0) literatureTopics.push(topic);
+    else literatureTopics[index] = topic;
+    fillLiteratureTopicSelect(literatureCase, topic.code);
+    lastLiteratureCase = topic.code;
+    literatureFilter.value = literatureQuery.value = "";
+    showLiteratureTopicForm(null, false);
+    byId("literature-capture").open = true;
+    await refreshLiterature({ message: `${mode}「${topic.label}」` });
+    if (literatureDialog.open) literatureQuery.focus();
+  } catch (error) {
+    literatureMessage.textContent = error.message;
+  } finally {
+    savingLiteratureTopic = literatureTopicSave.disabled = literatureCase.disabled = false;
+    updateLiteratureTopicControls();
+  }
+});
 literatureCase.addEventListener("change", () => {
+  lastLiteratureCase = literatureCase.value;
+  showLiteratureTopicForm(null, false);
+  updateLiteratureTopicControls();
   literatureQuery.value = "";
   refreshLiterature({ message: "" });
 });
@@ -423,10 +561,11 @@ byId("literature-filter-form").addEventListener("submit", (event) => {
 });
 byId("literature-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (collectingLiterature) return;
+  if (collectingLiterature || savingLiteratureTopic) return;
   const caseCode = literatureCase.value;
   const kind = literatureKinds.querySelector(":checked").value;
   collectingLiterature = true;
+  updateLiteratureTopicControls();
   literatureCollect.disabled = true;
   literatureExpand.disabled = true;
   literatureGenerate.disabled = true;
@@ -444,6 +583,7 @@ byId("literature-form").addEventListener("submit", async (event) => {
     literatureMessage.textContent = error.message;
   } finally {
     collectingLiterature = false;
+    updateLiteratureTopicControls();
     literatureCase.disabled = false;
     literatureKinds.disabled = false;
     literatureCollect.disabled = false;
@@ -453,13 +593,14 @@ byId("literature-form").addEventListener("submit", async (event) => {
 });
 
 literatureExpand.addEventListener("click", async () => {
-  if (collectingLiterature) return;
+  if (collectingLiterature || savingLiteratureTopic) return;
   const kind = literatureKinds.querySelector(":checked").value;
   if (kind !== "article") {
     literatureMessage.textContent = "批量扩展只用于论文";
     return;
   }
   collectingLiterature = true;
+  updateLiteratureTopicControls();
   literatureCollect.disabled = true;
   literatureExpand.disabled = true;
   literatureGenerate.disabled = true;
@@ -480,6 +621,7 @@ literatureExpand.addEventListener("click", async () => {
     literatureMessage.textContent = error.message;
   } finally {
     collectingLiterature = false;
+    updateLiteratureTopicControls();
     literatureCase.disabled = false;
     literatureKinds.disabled = false;
     literatureCollect.disabled = false;
@@ -489,12 +631,13 @@ literatureExpand.addEventListener("click", async () => {
 });
 
 async function generateCandidates(articleIds) {
-  if (collectingLiterature || !articleIds.length) return;
+  if (collectingLiterature || savingLiteratureTopic || !articleIds.length) return;
   if (!modelConfigured) {
     literatureMessage.textContent = "请先在 API 设置中配置模型，再生成候选条目";
     return;
   }
   collectingLiterature = true;
+  updateLiteratureTopicControls();
   literatureCollect.disabled = true;
   literatureExpand.disabled = true;
   literatureGenerate.disabled = true;
@@ -527,6 +670,7 @@ async function generateCandidates(articleIds) {
     if (created) note("候选条目已生成，可在「工具 → 待核对条目」审核", "success");
   } finally {
     collectingLiterature = false;
+    updateLiteratureTopicControls();
     literatureCase.disabled = false;
     literatureKinds.disabled = false;
     literatureCollect.disabled = false;
@@ -546,7 +690,8 @@ literatureGenerate.addEventListener("click", () => {
 });
 
 function caseLabel(code) {
-  return cases.find((item) => item.code === code)?.label || code;
+  return cases.find((item) => item.code === code)?.label
+    || literatureTopics.find((item) => item.code === code)?.label || code;
 }
 
 let candidateEditing = null;
@@ -623,14 +768,21 @@ function candidatePayload() {
   };
 }
 
-function renderCandidates(items) {
+function renderCandidates(allItems) {
+  candidateItems = allItems;
+  const caseCode = candidateTopicFilter.value;
+  const items = caseCode ? allItems.filter((item) => item.case_code === caseCode) : allItems;
+  pendingCandidateIds = items.filter((item) => item.status === "pending").map((item) => item.id);
+  approvePendingButton.disabled = pendingCandidateIds.length === 0;
+  approvePendingButton.textContent = pendingCandidateIds.length
+    ? `一键通过 (${pendingCandidateIds.length})` : "一键通过";
   const approved = items.filter((item) => item.status === "approved" && !item.merged_entry_id).length;
   const mergeButton = byId("merge-candidates");
   mergeButton.disabled = !approved;
   mergeButton.textContent = approved ? `合并已通过 (${approved})` : "合并已通过";
   candidatesHint.textContent = items.length
-    ? `${items.length} 条 · 已通过 ${approved}`
-    : "还没有待核对条目";
+    ? `${items.length} 条 · 待核对 ${pendingCandidateIds.length} · 已通过 ${approved}`
+    : caseCode ? "这个主题还没有候选条目" : "还没有待核对条目";
   if (!items.length) {
     candidatesList.replaceChildren(element("p", "file-empty", "在文献详情中点击「加入待核对条目」"));
     return;
@@ -681,18 +833,43 @@ async function refreshCaseCatalog() {
   saveTab();
 }
 
-async function openCandidates() {
+async function openCandidates(caseCode = candidateTopicFilter.value) {
   if (!candidatesDialog.open) candidatesDialog.showModal();
   byId("candidate-versions").hidden = true;
   candidatesList.hidden = false;
+  approvePendingButton.hidden = false;
+  approvePendingButton.disabled = true;
+  approvePendingButton.textContent = "一键通过";
+  mergeCandidatesButton.disabled = candidateTopicFilter.disabled = true;
   byId("candidate-versions-toggle").textContent = "版本记录";
   candidatesHint.textContent = "正在读取…";
   candidatesList.replaceChildren(element("p", "file-empty", "正在读取待核对条目…"));
   try {
-    const data = await request("/api/workspace/candidates");
+    const [data] = await Promise.all([request("/api/workspace/candidates"), loadLiteratureTopics()]);
+    fillLiteratureTopicSelect(candidateTopicFilter, caseCode, { all: "全部主题" });
     renderCandidates(data.candidates);
   } catch (error) {
     candidatesList.replaceChildren(element("p", "file-empty", error.message));
+  } finally {
+    candidateTopicFilter.disabled = false;
+  }
+}
+
+async function approvePendingCandidates() {
+  if (busy || approvePendingButton.disabled) return;
+  const ids = pendingCandidateIds;
+  setBusy(true);
+  approvePendingButton.disabled = true;
+  candidatesHint.textContent = `正在通过 ${ids.length} 条待核对记录…`;
+  try {
+    const { approved } = await request("/api/workspace/candidates/approve-pending", { ids });
+    if (candidatesDialog.open && !candidatesList.hidden) await openCandidates();
+    note(`已通过 ${approved} 条 · 可点击「合并已通过」入库`, "success");
+  } catch (error) {
+    candidatesHint.textContent = error.message;
+    approvePendingButton.disabled = false;
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -715,7 +892,9 @@ async function mergeApprovedCandidates() {
   if (busy || button.disabled) return;
   setBusy(true);
   try {
-    const result = await request("/api/workspace/knowledge/merge", {});
+    const result = await request("/api/workspace/knowledge/merge", {
+      case: candidateTopicFilter.value || undefined,
+    });
     await refreshCaseCatalog();
     await openCandidates();
     note(`已合并 ${result.merged} 条，工作台知识库共 ${result.total} 条`, "success");
@@ -729,6 +908,7 @@ async function mergeApprovedCandidates() {
 async function showCandidateVersions(show) {
   byId("candidate-versions").hidden = !show;
   candidatesList.hidden = show;
+  approvePendingButton.hidden = show;
   byId("candidate-versions-toggle").textContent = show ? "查看候选" : "版本记录";
   if (!show) return;
   const meta = byId("versions-meta");
@@ -832,7 +1012,14 @@ candidateForm.addEventListener("submit", async (event) => {
   }
 });
 
-byId("merge-candidates").addEventListener("click", mergeApprovedCandidates);
+const approvePendingButton = button("secondary-button", "一键通过", approvePendingCandidates);
+approvePendingButton.disabled = true;
+approvePendingButton.title = "通过当前列表中的全部待核对条目";
+candidatesHint.setAttribute("role", "status");
+const mergeCandidatesButton = byId("merge-candidates");
+mergeCandidatesButton.before(approvePendingButton);
+mergeCandidatesButton.addEventListener("click", mergeApprovedCandidates);
+candidateTopicFilter.addEventListener("change", () => renderCandidates(candidateItems));
 byId("candidate-versions-toggle").addEventListener("click", () => {
   showCandidateVersions(byId("candidate-versions").hidden);
 });
@@ -852,6 +1039,7 @@ const knowledgeFilter = byId("knowledge-filter");
 const knowledgeShowInactive = byId("knowledge-show-inactive");
 const knowledgeList = byId("knowledge-list");
 const knowledgeMeta = byId("knowledge-meta");
+const knowledgeCoveragePanel = byId("knowledge-coverage-panel");
 const knowledgeCoverageEl = byId("knowledge-coverage");
 const knowledgeEntryDialog = byId("knowledge-entry-dialog");
 const knowledgeEntryForm = byId("knowledge-entry-form");
@@ -860,26 +1048,20 @@ let knowledgeCoverage = [];
 let knowledgeEditing = null;
 let knowledgeTask = null;
 
-function openKnowledge({ caseCode = "", taskKey = "" } = {}) {
+async function openKnowledge({ caseCode = "", taskKey = "" } = {}) {
   if (!ready || busy) return;
   knowledgeEntries = [];
   knowledgeCoverage = [];
   knowledgeTask = taskKey ? { caseCode, key: taskKey } : null;
-  const all = element("option", "", "全部案例");
-  all.value = "";
-  knowledgeCase.replaceChildren(all, ...cases.map((item) => {
-    const option = element("option", "", item.label);
-    option.value = item.code;
-    return option;
-  }));
-  knowledgeCase.value = cases.some((item) => item.code === caseCode) ? caseCode : "";
+  knowledgeCoveragePanel.open = false;
+  fillLiteratureTopicSelect(knowledgeCase, caseCode, { all: "全部主题" });
   knowledgeFilter.value = "";
   knowledgeShowInactive.checked = false;
   if (!knowledgeDialog.open) knowledgeDialog.showModal();
-  loadKnowledge();
+  await loadKnowledge(caseCode);
 }
 
-async function loadKnowledge() {
+async function loadKnowledge(caseCode = knowledgeCase.value) {
   byId("knowledge-task-filter").hidden = true;
   knowledgeMeta.textContent = "正在读取…";
   knowledgeList.replaceChildren(element("p", "file-empty", "正在读取知识库…"));
@@ -888,7 +1070,9 @@ async function loadKnowledge() {
     const [data, coverage] = await Promise.all([
       request("/api/knowledge?include_inactive=1"),
       request("/api/coverage"),
+      loadLiteratureTopics(),
     ]);
+    fillLiteratureTopicSelect(knowledgeCase, caseCode, { all: "全部主题" });
     knowledgeEntries = data.entries;
     knowledgeCoverage = coverage.cases || [];
     renderKnowledgeCoverage();
@@ -946,6 +1130,13 @@ function renderCoverage(container, caseFilter, casesData, onTask) {
 }
 
 function renderKnowledgeCoverage() {
+  const customTopic = literatureTopics.some((item) => item.code === knowledgeCase.value);
+  knowledgeCoveragePanel.hidden = customTopic;
+  if (customTopic) {
+    knowledgeCoverageEl.replaceChildren();
+    knowledgeCoveragePanel.open = false;
+    return;
+  }
   renderCoverage(knowledgeCoverageEl, knowledgeCase.value, knowledgeCoverage, (item, task) => {
     const selected = knowledgeTask?.caseCode === item.code && knowledgeTask.key === task.key;
     knowledgeTask = selected ? null : { caseCode: item.code, key: task.key };
@@ -954,7 +1145,6 @@ function renderKnowledgeCoverage() {
 }
 
 function knowledgeMatches(entry) {
-  if (knowledgeCase.value && entry.case_code !== knowledgeCase.value) return false;
   if (!knowledgeShowInactive.checked && !entry.active) return false;
   const needle = knowledgeFilter.value.trim().toLowerCase();
   if (!needle) return true;
@@ -962,14 +1152,57 @@ function knowledgeMatches(entry) {
     .join(" ").toLowerCase().includes(needle);
 }
 
+function knowledgeEntryDetails(entry, title) {
+  const details = element("details", "knowledge-entry-details");
+  details.append(title);
+  details.addEventListener("toggle", () => {
+    if (!details.open || details.children.length > 1) return;
+    const content = element("div", "knowledge-entry-body");
+    for (const [label, value] of [["适用条件", entry.conditions], ["局限", entry.limitations]]) {
+      if (!value?.trim()) continue;
+      const line = element("p", "file-meta");
+      line.append(element("strong", "", label), "　", value);
+      content.append(line);
+    }
+    if (entry.evidence?.trim()) {
+      const sources = element("div", "knowledge-evidence");
+      sources.append(element("strong", "file-meta", "证据与来源"));
+      const { papers, unassigned } = referenceDetails({ text: entry.evidence });
+      for (const paper of papers) {
+        const line = element("p", "file-meta");
+        if (paper.urls.length === 1) {
+          const anchor = element("a", "reference-title-link", paper.title || "打开原文");
+          openReference(anchor, paper.urls[0]);
+          line.append(anchor);
+        } else {
+          line.append(paper.title || "文献来源");
+        }
+        if (paper.details) line.append("\n", paper.details);
+        sources.append(line);
+        if (paper.urls.length > 1) sources.append(referenceLinkList(paper.urls));
+      }
+      if (unassigned.length) sources.append(referenceLinkList(unassigned));
+      content.append(sources);
+    }
+    if (entry.source_row) content.append(element("p", "file-meta", entry.source_row));
+    if (!content.childElementCount) content.append(element("p", "file-meta", "这条记录暂无补充详情"));
+    details.append(content);
+  });
+  return details;
+}
+
 function renderKnowledge() {
-  const local = knowledgeEntries.filter((entry) => entry.origin === "local").length;
-  const inactive = knowledgeEntries.filter((entry) => !entry.active).length;
-  knowledgeMeta.textContent = `原始 ${knowledgeEntries.length - local} 条 · 工作台 ${local} 条 · 停用 ${inactive} 条`;
+  const caseCode = knowledgeCase.value;
+  const topic = literatureTopics.find((item) => item.code === caseCode);
+  const scopedEntries = caseCode ? knowledgeEntries.filter((entry) => entry.case_code === caseCode) : knowledgeEntries;
+  const local = scopedEntries.filter((entry) => entry.origin === "local").length;
+  const inactive = scopedEntries.filter((entry) => !entry.active).length;
+  knowledgeMeta.textContent = (topic ? `${topic.label} · 已入库 ${local} 条` :
+    `原始 ${scopedEntries.length - local} 条 · 工作台 ${local} 条`) + ` · 停用 ${inactive} 条`;
   const selectedCase = knowledgeCoverage.find((item) => item.code === knowledgeTask?.caseCode);
   const task = selectedCase?.tasks.find((item) => item.key === knowledgeTask.key);
   const ids = task ? new Set(task.entry_ids) : null;
-  const visible = knowledgeEntries.filter((entry) => (!ids || ids.has(entry.entry_id)) && knowledgeMatches(entry));
+  const visible = scopedEntries.filter((entry) => (!ids || ids.has(entry.entry_id)) && knowledgeMatches(entry));
   for (const row of knowledgeCoverageEl.querySelectorAll("[data-coverage-task]")) {
     row.setAttribute("aria-pressed", String(Boolean(task && row.dataset.coverageCase === selectedCase.code
       && row.dataset.coverageTask === task.key)));
@@ -980,6 +1213,16 @@ function renderKnowledge() {
       `${selectedCase.label} · ${task.label} · 显示 ${visible.length} / ${task.count} 条支撑条目`;
   }
   if (!visible.length) {
+    if (topic && !scopedEntries.length && !knowledgeFilter.value.trim()) {
+      const empty = element("div", "file-empty");
+      empty.append(element("p", "", "这个主题还没有知识条目。文献生成的候选经审核合并后会显示在这里"),
+        button("file-action", "查看主题资料", () => {
+          knowledgeDialog.close();
+          openLiterature(topic.code);
+        }));
+      knowledgeList.replaceChildren(empty);
+      return;
+    }
     knowledgeList.replaceChildren(element("p", "file-empty",
       task?.count === 0 ? "该任务还没有入库的支撑条目" : "没有匹配的知识条目"));
     return;
@@ -987,7 +1230,7 @@ function renderKnowledge() {
   knowledgeList.replaceChildren(...visible.map((entry) => {
     const row = element("article", "knowledge-row" + (entry.active ? "" : " is-inactive"));
     const main = element("div", "knowledge-main");
-    const title = element("h3");
+    const title = element("summary");
     title.append(
       element("span", "knowledge-id", `[${entry.entry_id}]`),
       " ",
@@ -998,11 +1241,10 @@ function renderKnowledge() {
     );
     if (!entry.active) title.append(" ", element("span", "knowledge-status", "已停用"));
     main.append(
-      title,
+      knowledgeEntryDetails(entry, title),
       element("p", "file-meta", [entry.case_name, entry.concept, entry.scenario]
         .filter(Boolean).join(" · ")),
       element("p", "knowledge-rationale", entry.rationale || ""),
-      element("p", "file-meta", entry.source_row || ""),
     );
     const actions = element("div", "candidate-actions");
     if (entry.origin === "local") {

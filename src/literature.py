@@ -13,6 +13,7 @@ from unicodedata import normalize
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 from search import normalize_search_text, paper_identifiers, phrase_matches, search_terms
@@ -121,6 +122,12 @@ CREATE TABLE IF NOT EXISTS literature_data_files (
     file_id TEXT NOT NULL,
     content BLOB NOT NULL,
     PRIMARY KEY (article_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS literature_topics (
+    code TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    label_key TEXT NOT NULL UNIQUE,
+    query TEXT NOT NULL
 );
 """
 
@@ -498,8 +505,66 @@ class LiteratureStore:
                    SELECT article_id FROM literature_records WHERE provider='Zenodo')"""
         )
 
+    def topics(self):
+        with self.workspace.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT code, label, query FROM literature_topics ORDER BY rowid")]
+
+    def save_topic(self, payload):
+        payload = ensure_object(payload)
+        label = field_text(payload.get("label"), "主题名称", 60, required=True)
+        query = field_text(payload.get("query", ""), "默认检索词", 180)
+        label_key = " ".join(normalize("NFKC", label).casefold().split())
+        code = payload.get("code")
+        with self.workspace.connect(write=True) as conn:
+            if code is not None:
+                if not isinstance(code, str) or not conn.execute(
+                    "SELECT 1 FROM literature_topics WHERE code=?", (code,)
+                ).fetchone():
+                    raise WorkspaceError(404, "找不到这个自定义主题")
+            if conn.execute("SELECT 1 FROM literature_topics WHERE label_key=? AND code<>?",
+                            (label_key, code or "")).fetchone():
+                raise WorkspaceError(409, "已有同名主题")
+            if code is None:
+                code = "TOP" + uuid4().hex[:16].upper()
+                conn.execute("INSERT INTO literature_topics (code, label, label_key, query) VALUES (?, ?, ?, ?)",
+                             (code, label, label_key, query))
+            else:
+                conn.execute("UPDATE literature_topics SET label=?, label_key=?, query=? WHERE code=?",
+                             (label, label_key, query, code))
+        return {"code": code, "label": label, "query": query}
+
+    def settings(self, case_code, kind="article"):
+        if isinstance(case_code, str) and case_code not in CASES:
+            with self.workspace.connect() as conn:
+                topic = conn.execute("SELECT label, query FROM literature_topics WHERE code=?", (case_code,)).fetchone()
+            if topic and kind in ("article", "dataset"):
+                return ("Crossref" if kind == "article" else "Zenodo"), topic["query"] or topic["label"]
+        return case_settings(case_code, kind)
+
+    def has_record(self, case_code, article_id, kind):
+        if not isinstance(case_code, str) or not isinstance(article_id, str):
+            return False
+        with self.workspace.connect() as conn:
+            return conn.execute("SELECT 1 FROM literature_cases WHERE case_code=? AND article_id=? AND kind=?",
+                                (case_code, article_id, kind)).fetchone() is not None
+
+    def save_to_topic(self, article_id, code):
+        with self.workspace.connect(write=True) as conn:
+            if not isinstance(code, str) or not conn.execute(
+                "SELECT 1 FROM literature_topics WHERE code=?", (code,)
+            ).fetchone():
+                raise WorkspaceError(404, "找不到这个自定义主题")
+            record = conn.execute("SELECT kind FROM literature_cases WHERE article_id=? LIMIT 1",
+                                  (article_id,)).fetchone()
+            if not record:
+                raise WorkspaceError(404, "找不到这条原始资料")
+            cursor = conn.execute("INSERT OR IGNORE INTO literature_cases (case_code, article_id, kind) VALUES (?, ?, ?)",
+                                  (code, article_id, record["kind"]))
+            return {"added": bool(cursor.rowcount)}
+
     def list(self, case_code, kind="article", offset=0, limit=None, *, filter_text=""):
-        provider, query = case_settings(case_code, kind)
+        provider, query = self.settings(case_code, kind)
         if type(offset) is not int or offset < 0:
             raise WorkspaceError(400, "分页起点不正确")
         if limit is not None and (type(limit) is not int or not 1 <= limit <= 200):
@@ -540,7 +605,7 @@ class LiteratureStore:
         payload = ensure_object(payload)
         case_code = payload.get("case")
         kind = payload.get("kind", "article")
-        provider, default_query = case_settings(case_code, kind)
+        provider, default_query = self.settings(case_code, kind)
         query = field_text(payload.get("query", ""), "检索词", 180) or default_query
         limit = payload.get("limit", 6)
         if type(limit) is not int or not 1 <= limit <= MAX_RECORDS:
@@ -624,17 +689,16 @@ class LiteratureStore:
     def expand(self, payload):
         payload = ensure_object(payload)
         case_code = payload.get("case")
-        if case_code not in CASE_TOPICS:
-            raise WorkspaceError(400, "请选择一个研究案例")
+        _, query = self.settings(case_code)
+        queries = CASE_TOPICS.get(case_code, (query,))
+        providers = EXPAND_PROVIDERS.get(case_code, ("OpenAlex", "Crossref"))
         limit = payload.get("limit_per_query", 4)
         if type(limit) is not int or not 1 <= limit <= 8:
             raise WorkspaceError(400, "每个检索词采集数量须为 1 至 8")
         if not self.collecting.acquire(blocking=False):
             raise WorkspaceError(409, "已有文献正在采集，请稍后重试")
         try:
-            jobs = [(provider, query)
-                    for query in CASE_TOPICS[case_code]
-                    for provider in EXPAND_PROVIDERS[case_code]]
+            jobs = [(provider, query) for query in queries for provider in providers]
             results = [None] * len(jobs)
             errors = []
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -669,8 +733,8 @@ class LiteratureStore:
                     added += self._store_article(
                         conn, case_code, "article", provider, article, raw)
             return {
-                "provider": "、".join(EXPAND_PROVIDERS[case_code]),
-                "queries": list(CASE_TOPICS[case_code]),
+                "provider": "、".join(providers),
+                "queries": list(queries),
                 "found": len(articles),
                 "added": added,
                 "provider_counts": provider_counts,
@@ -758,7 +822,7 @@ class LiteratureStore:
             self.collecting.release()
 
     def export(self, case_code, kind="article"):
-        case_settings(case_code, kind)
+        self.settings(case_code, kind)
         with self.workspace.connect() as conn:
             rows = conn.execute(
                 """SELECT a.id, a.data, a.collected_at, a.fulltext, r.provider, r.data AS raw
@@ -820,7 +884,7 @@ class LiteratureStore:
 
     def evidence(self, case_code, question, limit=6):
         """Select abstract-backed local literature. A missing case searches all collected articles."""
-        if (case_code is not None and case_code not in CASES) or type(limit) is not int or limit <= 0:
+        if type(limit) is not int or limit <= 0:
             return []
         question = normalize_search_text(unquote(question))
         if not question:
@@ -872,7 +936,9 @@ class LiteratureStore:
         return sources
 
     def related(self, case_code, question):
-        if case_code not in CASES:
+        try:
+            self.settings(case_code)
+        except WorkspaceError:
             return []
         identifiers = paper_identifiers(normalize_search_text(unquote(question)))
         aliases = " ".join(term for label, term in FIELD_ALIASES.items() if label in question)

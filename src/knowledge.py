@@ -299,7 +299,12 @@ def recommend(question, entries, limit=3, *, retain_order=False):
     return [{field: entry[field] for field in METHOD_FIELDS} for entry in matches], matches
 
 
-CONCEPT_INTENT = re.compile(r"对应|是什么|什么意思|有何区别|有什么区别|同一个|概念|区别|区分|\bwhat is\b|\bdifference\b", re.I)
+CONCEPT_INTENT = re.compile(
+    r"对应|是什么|什么意思|有何区别|有什么区别|同一个|概念|区别|区分|检测还是.{0,8}分割|分割还是.{0,8}检测|"
+    r"(?:够用吗|能满足吗)[？?，,。\s]*(?:模型|算法)(?:最后)?(?:要|应该)?(?:给我|输出)什么|\bwhat is\b|\bdifference\b", re.I,
+)
+METHOD_SELECTION = re.compile(r"(?:优先|首先|先)?推荐(?:哪(?:个|种|一类)|什么)(?:.{0,4})(?:方法|模型|算法)|"
+                              r"首选(?:什么|哪(?:个|种))(?:.{0,4})(?:方法|模型|算法)")
 CONTEXT_REFERENCE = re.compile(
     r"(?:^(?:那(?:么)?[，,:：\s]*)?(?:它(?:们)?(?:的|能|可|适|要|需|怎|有|是|和|与|对|$)|"
     r"(?:这(?:个|种|些|几[个种])|该|那[个种])(?:方[法案]|模型|算法|结果|选项|步骤|"
@@ -365,6 +370,15 @@ SOURCE_FOLLOW_UP = re.compile(
     r"(?:find|show me|look for) (?:some )?(?:more|newer|related) (?:papers|studies|sources))\s*[。！？，,.?!]*$",
     re.I,
 )
+BASIS_FOLLOW_UP = re.compile(
+    r"^(?:那[，,\s]*)?(?:(?:你(?:这[个条次](?:建议|说法|结论|回答))?|刚才|前面|上述|上面|这[个条项](?:建议|说法|结论))(?:的)?\s*)?"
+    r"(?:依据(?:是什么|在哪|有哪些|有啥)|(?:有没有|有无|有什么|有哪些|有)(?:相关)?(?:论文依据|文献依据|论文支持|文献支持|依据|论文|文献)[吗么]?|"
+    r"(?:请)?(?:给我|列出|提供)(?:几篇|[一二两三四五六七八九十\d]+篇|一些)?(?:相关(?:的)?)?(?:论文|文献))"
+    r"(?:[，,。？！?!\s]*(?:请)?(?:给我|列出|提供)(?:几篇|[一二两三四五六七八九十\d]+篇|一些)?"
+    r"(?:(?:能够|能|可以)?(?:支撑|支持|证明)(?:你的|这个|上述)?(?:依据|建议|说法|结论)?的|相关(?:的)?)?(?:论文|文献))?"
+    r"[。？！?!\s]*$|^(?:what (?:sources|papers|evidence) support (?:this|that|your (?:answer|recommendation))|"
+    r"can you cite (?:some )?sources for (?:this|that))\s*[.?!]*$", re.I,
+)
 COURTESY = re.compile(
     r"^(?:(?:谢谢(?:你|了)?|感谢(?:你)?|明白了|知道了|懂了|收到|好的|好|thanks|thank you|ok(?:ay)?|got it)"
     r"[!！.,，。\s]*)+$", re.I,
@@ -426,7 +440,7 @@ def prior_answer(question, recent):
 
 def refers_to_answer(question, response):
     if any(pattern.search(question) for pattern in (
-        SHORT_FOLLOW_UP, CONTEXT_REFERENCE, CONDITION_FOLLOW_UP, SOURCE_FOLLOW_UP, FIRST_TWO, RELATIVE_ORDINAL
+        SHORT_FOLLOW_UP, CONTEXT_REFERENCE, CONDITION_FOLLOW_UP, SOURCE_FOLLOW_UP, BASIS_FOLLOW_UP, FIRST_TWO, RELATIVE_ORDINAL
     )):
         return True
     ordinals = list(ORDINAL.finditer(question))
@@ -599,7 +613,8 @@ def dialogue_scope(question, entries, preferred, recent):
         case = max(scores, key=lambda code: (scores[code], code == (inherited.case if inherited else preferred), code))
         if inherited and (case == inherited.case or scores[case] < 6):
             return inherited
-        return DialogueScope(case, "concept" if CONCEPT_INTENT.search(question) else "method", question)
+        concept = CONCEPT_INTENT.search(question) and not METHOD_SELECTION.search(question)
+        return DialogueScope(case, "concept" if concept else "method", question)
     return inherited
 
 
