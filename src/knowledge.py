@@ -352,6 +352,24 @@ CONDITION_FOLLOW_UP = re.compile(
     r"(?:已标注(?:的)?样本|数据|样本|标注|图(?:片|像)?|标签|对照组)"
     r"\s*(?:呢|怎么办|该怎么做|还能用吗|可以吗)?[。！？.!?]*$)", re.I,
 )
+DATA_CONDITION_FOLLOW_UP = re.compile(
+    r"^(?:那(?:么)?[，,\s]*)?(?:(?:如果|假如|要是|现在(?:发现)?|目前)[，,\s]*)?"
+    r"(?:(?:我|我们)(?:手里|手头|目前)?\s*|(?:手里|手头)\s*)?"
+    r"(?:只有|仅有|只剩|只拿到|只给了?|只标了?|没有|缺少|缺了|少了|多了|新增了|只能用|能拿到的只有)\s*"
+    r"(?:[一二两三四五六七八九十几百\d]+\s*(?:个|张|份|条|个月|周|天|例)?|有限的?|少量|很少的?)?\s*"
+    r"(?:(?:图像|照片|图|切片|病例|患者|设备|记录|区域|页|帧|样本|整图)级(?:别)?(?:的)?(?:标签|标注)|"
+    r"(?:每张(?:图像|照片|切片)的(?:标签|标注)|哪些(?:图像|照片|切片)(?:可疑|有病灶))|"
+    r"(?:训练|验证|测试|历史)?(?:时间序列|数据|样本|标签|标注|对照组)|"
+    r"(?:未标注的)?(?:图像|切片|照片)|(?:人工|正例|部分|像素级|病例级)(?:标签|标注)|"
+    r"(?:像素|时空|空间)?(?:分辨率|间距)|(?:边界框|轮廓|掩膜)(?:标注)?|比例尺)\s*"
+    r"[，,。；;\s]*(?:(?:这样|那)?(?:该|还|我|我们|能|可以|应该|先|要|该先|要先|可以先|能先)*"
+    r"(?:做哪一步|做什么|从哪一步开始|从哪开始|怎么办|怎么(?:开始|做|改|调整|验证|回测|评估|挑模型)|"
+    r"如何(?:开始|做|调整|验证|评估)|怎么改原方案|还缺什么|够用|用原方案|做基线|呢)(?:吗|呢)?[。？！?!\s]*|[。？！?!\s]*)$"
+    r"|^(?:and |what )?if (?:i|we) (?:only have|have only|do not have|lack) "
+    r"(?:(?:a few|some|limited|fewer) )?(?:(?:image|slice|patient|record|object|frame)[ -]level )?"
+    r"(?:samples|labels|annotations|data|controls|masks|bounding boxes|observations)"
+    r"[,.?\s]*(?:(?:what (?:can|should) (?:i|we) do(?: first)?|how (?:do|should) (?:i|we) (?:start|adjust|proceed|test))\s*[.?!]*)?$", re.I,
+)
 TOPIC_RESET = re.compile(
     r"^(?:先(?:换|聊|问)|我们(?:换|聊))?\s*(?:换(?:个|一个)?话题|另(?:外)?(?:一个|个)问题|"
     r"说点别的|先问个别的|新问题|new topic\b|unrelated question\b|separate question\b)\s*[：:,，。]?", re.I,
@@ -371,11 +389,13 @@ SOURCE_FOLLOW_UP = re.compile(
     re.I,
 )
 BASIS_FOLLOW_UP = re.compile(
-    r"^(?:那[，,\s]*)?(?:(?:你(?:这[个条次](?:建议|说法|结论|回答))?|刚才|前面|上述|上面|这[个条项](?:建议|说法|结论))(?:的)?\s*)?"
+    r"^(?:那[，,\s]*)?(?:你(?:得出|得到|提出)(?:的)?(?:这些|这个|上述)(?:结论|判断|说法|建议)的)?"
+    r"(?:(?:你(?:这[个条次](?:建议|说法|结论|回答))?|刚才|前面|上述|上面|这[个条项](?:建议|说法|结论))(?:的)?\s*)?"
     r"(?:依据(?:是什么|在哪|有哪些|有啥)|(?:有没有|有无|有什么|有哪些|有)(?:相关)?(?:论文依据|文献依据|论文支持|文献支持|依据|论文|文献)[吗么]?|"
-    r"(?:请)?(?:给我|列出|提供)(?:几篇|[一二两三四五六七八九十\d]+篇|一些)?(?:相关(?:的)?)?(?:论文|文献))"
-    r"(?:[，,。？！?!\s]*(?:请)?(?:给我|列出|提供)(?:几篇|[一二两三四五六七八九十\d]+篇|一些)?"
-    r"(?:(?:能够|能|可以)?(?:支撑|支持|证明)(?:你的|这个|上述)?(?:依据|建议|说法|结论)?的|相关(?:的)?)?(?:论文|文献))?"
+    r"(?:请)?(?:给我(?:找)?|列出|提供)(?:几篇|[一二两三四五六七八九十\d]+篇|一些)?"
+    r"(?:(?:能够|能|可以)?(?:支撑|支持|证明)(?:你的|这个|上述|这些)?(?:依据|建议|说法|结论|判断)?的|相关(?:的)?)?(?:论文|文献))"
+    r"(?:[，,。？！?!\s]*(?:请)?(?:给我(?:找)?|列出|提供)(?:几篇|[一二两三四五六七八九十\d]+篇|一些)?"
+    r"(?:(?:能够|能|可以)?(?:支撑|支持|证明)(?:你的|这个|上述|这些)?(?:依据|建议|说法|结论|判断)?的|相关(?:的)?)?(?:论文|文献))?"
     r"[。？！?!\s]*$|^(?:what (?:sources|papers|evidence) support (?:this|that|your (?:answer|recommendation))|"
     r"can you cite (?:some )?sources for (?:this|that))\s*[.?!]*$", re.I,
 )
@@ -440,7 +460,8 @@ def prior_answer(question, recent):
 
 def refers_to_answer(question, response):
     if any(pattern.search(question) for pattern in (
-        SHORT_FOLLOW_UP, CONTEXT_REFERENCE, CONDITION_FOLLOW_UP, SOURCE_FOLLOW_UP, BASIS_FOLLOW_UP, FIRST_TWO, RELATIVE_ORDINAL
+        SHORT_FOLLOW_UP, CONTEXT_REFERENCE, CONDITION_FOLLOW_UP, DATA_CONDITION_FOLLOW_UP,
+        SOURCE_FOLLOW_UP, BASIS_FOLLOW_UP, FIRST_TWO, RELATIVE_ORDINAL
     )):
         return True
     ordinals = list(ORDINAL.finditer(question))

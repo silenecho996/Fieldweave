@@ -17,12 +17,14 @@ from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
 from ask import SYSTEM_MESSAGE, grounded_content
-from concept_notes import alignment_detail, concept_evidence_passages
+from concept_notes import alignment_detail, concept_evidence_passages, slice_screening_detail
 from knowledge import (
-    BASIS_FOLLOW_UP, CASE_PRESETS, CONSTRAINT_CHANGE, COVERAGE, PAPER_LINKS, align_concepts, case_catalog, coverage_report,
+    BASIS_FOLLOW_UP, CASE_PRESETS, CONSTRAINT_CHANGE, COVERAGE, DATA_CONDITION_FOLLOW_UP, PAPER_LINKS, align_concepts, case_catalog, coverage_report,
     dialogue_scope, prior_answer, recommend, reference, result_names_in,
 )
-from external_search import graph_application_passage, graph_application_request, search_external_literature
+from external_search import (
+    graph_application_passage, graph_application_request, road_graph_source, road_graph_subject, search_external_literature,
+)
 from evidence_check import review_answer, review_guidance, verify_claims
 from literature import LiteratureStore
 from method_docs import crawl_source, source_list as method_doc_sources
@@ -40,7 +42,7 @@ from search import DEFAULT_DB, load_entries, matched_concepts
 from study_constraints import (
     ALLOCATION_DRAFT, DATA_BOUNDARY, DESIGN_REVISION, GROUP_SHIFT, MISSED_CASES, PARTIAL_LABEL_CHANGE,
     PREREQUISITES, SCREENING, SEGMENTATION, SPATIAL_ANNOTATION, TWO_GROUPS, ZERO_AUDIT,
-    answer_respects_annotation_inputs, answer_respects_geometry,
+    answer_respects_annotation_inputs, answer_respects_geometry, coarse_image_label_plan,
     budget_is_respected, measured_slice_area, missed_cases_guidance, prerequisite_summary, review_budget,
     study_fallback, study_focus,
 )
@@ -225,6 +227,12 @@ OVERVIEW_REQUEST = re.compile(
     r"|(?:用|说)(?:通俗|简单)的话|^(?:请|能否)?\s*(?:简单)?(?:介绍一下|概述一下)"
     r"|\b(?:what is|what's|explain)\b[^.?!\n]{0,100}\b(?:connection|relationship|link)\b[^.?!\n]{0,40}\bbetween\b"
     r"|\bhow (?:are|is)\b[^.?!\n]{1,100}\b(?:connected|related) to\b", re.I,
+)
+CONCEPT_MAPPING_REQUEST = re.compile(
+    r"(?:对应|相当于|可以理解为)(?:[^？?。\n]{0,28}?(?:的|中|里))?\s*(?:什么|哪个|哪种|哪一类)\s*"
+    r"(?:概念|任务|问题|术语|指标)|"
+    r"\b(?:what|which)\b[^.?!\n]{0,80}\b(?:concept|task|term)\b[^.?!\n]{0,50}"
+    r"\b(?:corresponds? to|maps? to|equivalent to)\b", re.I,
 )
 EVIDENCE_CONSTRAINT = re.compile(
     r"实证|系统综述|文献综述|统计显著|证明|有效性|准确率|因果|提升多少|效果如何|验证|"
@@ -1110,6 +1118,15 @@ def general_answer(question, profile, recent, *, overview=False, worked_example=
     if worked_example and (example := indexed_forecast_example(question)):
         result["answer"] = example
         return result
+    if (overview and CONCEPT_MAPPING_REQUEST.search(question) and road_graph_subject(question)
+            and re.search(r"最短(?:路|路径)|\bshortest path\b", question, re.I)):
+        result["answer"] = (
+            "在城市道路交通规划中，最短路算法对应**寻找最小出行成本的路线**。"
+            "把路口当作节点、路段当作边，路段长度作为权重时求最短距离，行程时间作为权重时求最快路线。\n\n"
+            "例如，要衡量各小区到医院的可达性，可以先算从每个小区到最近医院的最短路网时间，"
+            "再统计一定时间内能到达医院的人口比例。要估计整张路网的车流分配，还需要出行需求和路段拥堵等信息。"
+        )
+        return result
     if not profile:
         result["notice"] = ("这项推演需要连接一个模型" if worked_example else
                             "概念解释需要连接一个模型" if overview else "普通问题需要连接一个模型")
@@ -1366,6 +1383,34 @@ def per_paper_answer(question, profile, external):
     return result
 
 
+def supporting_paper_answer(question, profile, previous_turn, external):
+    topic = previous_turn["question"]
+    sources = external.get("sources", [])
+    road_topic = road_graph_subject(topic)
+    if road_topic:
+        sources = [source for source in sources if road_graph_source(source)]
+    field = "能支撑前文哪一点的摘要原句"
+    lookup = (f"研究问题：{topic}\n前文回答：{(previous_turn.get('response') or {}).get('answer', '')[:2400]}\n"
+              "仅当论文摘要直接支持前文的具体判断时才摘录对应原句。讨论同一领域不足以支撑前文判断。"
+              "主题无关的论文标记为不相关。")
+    rows = paper_detail_rows(lookup, profile, sources, [field])
+    confirmed = [(source, values[field]) for source, values in rows if values.get(field)]
+    pending = [(source, "") for source, values in rows if road_topic and not values.get(field)]
+    selected = limit_requested_papers(question, confirmed + pending)
+    result = external_answer(question, None, (), {"sources": [source for source, _ in selected]})
+    if not selected:
+        result["notice"] = "本次没有找到能核对上一轮说法的论文。"
+        return result
+    count = sum(bool(passage) for _, passage in selected)
+    lines = [f"有 {count} 篇资料的摘要提供了可核对的片段。" if count else "以下是与上一轮主题相关的候选，能否支撑具体结论还需查原文。"]
+    for source, passage in selected:
+        detail = ("**摘要依据**　「" + re.sub(r"[<>\[\]*`]+", "", passage) + "」" if passage
+                  else "**待核对**　现有摘要或书目信息不足以确认能支撑哪一点。")
+        lines.extend([paper_label(source), detail])
+    result.update(answer="\n\n".join(lines), notice="")
+    return result
+
+
 def external_answer(question, profile, recent, external, *, library=False, verifier=None, task=None, applications=False):
     sources = external.get("sources", [])
     result = {
@@ -1555,6 +1600,17 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
         if bibliography := previous_bibliography(question, anchor[1].get("question", ""), previous, turns_back):
             return bibliography
     public_request = public_request or basis_follow_up
+    basis_turn = anchor[1] if basis_follow_up else None
+    if basis_turn and DATA_CONDITION_FOLLOW_UP.fullmatch(basis_turn.get("question", "").strip()):
+        linked_turns = study_history(recent, anchor)
+        if len(linked_turns) > 1:
+            topic = "\n".join(turn["question"] for turn in linked_turns)
+            basis_turn = {**basis_turn, "question": topic}
+    if basis_turn and BASIS_FOLLOW_UP.fullmatch(basis_turn.get("question", "").strip()):
+        for turn in reversed(recent[:-turns_back]):
+            if turn.get("question") and not BASIS_FOLLOW_UP.fullmatch(turn["question"].strip()):
+                basis_turn = turn
+                break
     evidence_required = bool(public_request or citation_ids(source_text) or EXPLICIT_SOURCE_REQUIREMENT.search(source_text))
     linked_questions = [turn["question"] for turn in study_history(recent, anchor)]
     screening_revision = (anchor and (GROUP_SHIFT.search(question) or TWO_GROUPS.search(question))
@@ -1569,6 +1625,12 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
         return result
     if (automatic and not evidence_required and not answering_directly and not research_task(question)
             and not EMPIRICAL_COMPARISON.search(question)):
+        if (anchor and DATA_CONDITION_FOLLOW_UP.fullmatch(question.strip())
+                and (answer := coarse_image_label_plan(question, linked_questions))):
+            result = general_answer(question, None, ())
+            result.update(answer=answer, notice="", context={
+                **answer_context("general", turns_back), "deliverable": "method_design"})
+            return result
         focus = study_focus(question)
         prior_question = anchor[1]["question"] if anchor else ""
         prior_deliverable = (previous.get("context") or {}).get("deliverable")
@@ -1590,6 +1652,8 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
             focus = "transfer"
         if focus or VALIDATION_PLAN.search(question) or revising_design:
             return validation_answer(question, profile, recent, anchor, guidance_verifier, focus=focus)
+        if anchor and not wants_sources and DATA_CONDITION_FOLLOW_UP.fullmatch(question.strip()):
+            return validation_answer(question, profile, recent, anchor, guidance_verifier)
     if automatic:
         if not answering_directly:
             scope = dialogue_scope(question, entries, preferred, recent)
@@ -1627,7 +1691,8 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
             return result
     task = research_task(question) if automatic and not answering_directly else None
     overview = (automatic and not answering_directly and not wants_sources and task is None
-                and OVERVIEW_REQUEST.search(question) and not EVIDENCE_CONSTRAINT.search(question))
+                and (OVERVIEW_REQUEST.search(question) or CONCEPT_MAPPING_REQUEST.search(question))
+                and not EVIDENCE_CONSTRAINT.search(question))
     if overview:
         # A known concept mapping still deserves its local evidence; a broad
         # conceptual explanation should not become a literature synthesis.
@@ -1697,9 +1762,9 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
             external = {"sources": previous_sources}
         elif external_fetcher is not None:
             external_query = retrieval_query
-            if basis_follow_up and not previous_sources:
-                topic = anchor[1].get("question", "")
-                methods = " ".join(item.get("method", "") for item in previous.get("results", [])[:2])
+            if basis_follow_up:
+                topic = basis_turn.get("question", "")
+                methods = " ".join(item.get("method", "") for item in (basis_turn.get("response") or {}).get("results", [])[:2])
                 external_query = "\n".join(filter(None, (topic, methods, "学术论文")))
             elif previous_sources and anchor and (not scope or scope.turns_back):
                 titles = " ".join(item["title"] for item in previous_sources[:2])[:220]
@@ -1709,7 +1774,7 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
                     subject = external_query[:details.start()].rstrip(" ，,。；;？?：:")
                     if subject:
                         external_query = subject
-            if public_request and profile is None and not graph_application_request(external_query):
+            if public_request and not basis_follow_up and profile is None and not graph_application_request(external_query):
                 anchor_query = anchor[1].get("question", "") if scope and scope.turns_back and anchor else ""
                 topic = public_query_text(anchor_query or external_query)
                 external_query = topic or (hits[0]["method"] if hits else question)
@@ -1723,6 +1788,7 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
                 if public_request:
                     external = external_fetcher(external_query, force=True, year_range=year_range,
                                                 prefer_recent=prefer_recent,
+                                                **({"supporting": True} if basis_follow_up else {}),
                                                 **({"public_data": True} if PUBLIC_DATA_REQUEST.search(source_text) else {}))
                 elif weak_evidence:
                     external = external_fetcher(external_query, force=True) if profile or scope or turns_back else None
@@ -1735,6 +1801,12 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
         source_matches = [source for source in external["sources"] if task.supported_by(
             source["title"] + "\n" + (source.get("abstract") or ""))]
         external = {**external, "sources": source_matches}
+    if basis_follow_up and not paper_details:
+        result = supporting_paper_answer(question, profile, basis_turn, external or {})
+        result["context"] = answer_context("literature", turns_back)
+        if degraded:
+            result["notice"] += " 部分公开来源暂时不可用。"
+        return result
     if external and external.get("sources"):
         library = not public_request and not weak_evidence and previous.get("kind") == "library"
         if paper_list:
@@ -1778,11 +1850,18 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
             result["notice"] = (result["notice"] + " 部分公开来源暂时不可用。").strip()
         return result
     detail = None
+    focused_screening = None
     if mode == "method":
         results = [{**item, **method_note(item["entry_id"])} for item in results]
     elif results:
         by_id = {entry["entry_id"]: entry for entry in case_entries}
-        detail = alignment_detail(results, by_id, focused=bool(scope and scope.focus_ids))
+        if case_code == "MED" and not wants_sources and not task and not (scope and scope.focus_ids):
+            focused_screening = slice_screening_detail(question, by_id)
+        detail = focused_screening or alignment_detail(results, by_id, focused=bool(scope and scope.focus_ids))
+        if focused_screening:
+            row_ids = {entry_id for row in detail["rows"] for entry_id in row["entry_ids"]}
+            hits = [entry for entry in hits if entry["entry_id"] in row_ids]
+            results = [item for item in results if row_ids.intersection(item["entry_ids"])] or results
         cited = {entry["entry_id"] for entry in hits}
         for row in detail["rows"]:
             for entry_id in row["entry_ids"]:
@@ -1795,7 +1874,7 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
     source, answer, notice, thinking = (
         model_answer(question, mode, results, hits, profile, recent, retrieval_query, concept_detail=detail,
                      follow_up=follow_up, allow_guidance=bool(advice_verifier))
-        if hits else ("local", "", empty, "")
+        if hits and not focused_screening else ("local", "", "" if focused_screening else empty, "")
     )
     if public_request:
         fallback = "公开检索未返回符合条件的文献。下面展示本地背景资料，可能超出所要求的年份。" if year_range else "公开检索未返回可用文献。下面展示本地背景资料。"
@@ -1815,6 +1894,8 @@ def answer_question(payload, entries, profile=None, recent=(), limit=6, external
     }
     if detail:
         result["alignment_detail"] = detail
+    if focused_screening:
+        return result
     if hits and related_fetcher is not None and (wants_sources or task or not automatic or (scope and scope.focus_ids)):
         labels = " ".join(entry["method"] + " " + entry["concept"] for entry in hits[:3])
         supplementary_query = f"{retrieval_query}\n{labels}" if scope and scope.turns_back else retrieval_query

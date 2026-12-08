@@ -34,6 +34,28 @@ PARTIAL_LABEL_CHANGE = re.compile(
     r"\b(?:only (?:one|some) (?:view|image|slice)s? (?:is|are) labelled|the other views? (?:are )?unlabelled)\b", re.I,
 )
 SEGMENTATION = re.compile(r"分割|\bsegmentation\b", re.I)
+COARSE_IMAGE_LABELS = re.compile(
+    r"(?:只(?:有|给|标|剩)|仅(?:有|给|标))[^。！？\n]{0,14}"
+    r"(?:(?:切片|图像|整图|照片|帧)级(?:别)?(?:的)?(?:标签|标注)|"
+    r"每张(?:切片|图像|照片)的(?:标签|标注)|哪些(?:切片|图像|照片)(?:可疑|有病灶))|"
+    r"\b(?:only have|have only|only) (?:slice|image|frame)[ -]level (?:labels|annotations)\b", re.I,
+)
+SLICE_INPUT = re.compile(r"切片|\b(?:ct|mri|slices?)\b", re.I)
+
+
+def coarse_image_label_plan(question, earlier_questions):
+    """A screening baseline from coarse labels, with no implied pixel ground truth."""
+    if not COARSE_IMAGE_LABELS.search(question):
+        return ""
+    context = "\n".join([*earlier_questions, question])
+    unit = "切片" if SLICE_INPUT.search(context) else "图像"
+    grouping = "按患者划分数据，同一患者的切片放在同一集合" if unit == "切片" else "按拍摄对象或场景分组，避免同一对象跨训练集和测试集"
+    return (f"**先做{unit}级筛查。** 输入整张{unit}，用已确认的可疑和不可疑标签训练一个二分类基线，"
+            f"输出每张{unit}的可疑分数，用于排序和人工复核。如果只标出了可疑样本，其余先保留为未标注，"
+            "补核一批阴性样本后再做常规二分类。\n\n"
+            f"**怎么验证**　{grouping}。在验证集选筛查阈值，在独立测试集报告可疑样本的召回率和复核量。\n\n"
+            "**后续勾轮廓**　现有标签没有像素级边界。做常规监督分割及验证轮廓质量时，需补目标轮廓或掩膜，"
+            "并为独立测试对象准备参考标注。")
 IMAGE_ACCESS = re.compile(r"只有编号|仅有编号|无原图|没有原图|无法访问原图")
 IMAGE_ACCESS_OVERCLAIM = re.compile(
     r"(?:只有编号|仅有编号|无原图|没有原图|无法访问原图)[^。！？\n]{0,26}"

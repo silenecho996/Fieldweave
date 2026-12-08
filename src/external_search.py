@@ -52,9 +52,30 @@ EXPANDED_BFS = re.compile(
 GRAPH_CONTEXT = re.compile(r"\b(?:graphs?|trees?|traversal|frontiers?|unweighted)\b|图论|图遍历|树遍历|无权图")
 ROAD_INTENT = re.compile(r"交通路线|交通路网|道路(?:网|规划|路径)|公路|\b(?:road|street|highway|traffic|transportation)\b", re.I)
 ROAD_EVIDENCE = re.compile(
-    r"交通路线|交通路网|道路|公路|\b(?:roads?|streets?|highways?|roadway|intersections?|bus routes?|"
+    r"交通路线|交通路网|道路|公路|路网|\b(?:roads?|streets?|highways?|roadway|intersections?|bus routes?|"
     r"urban traffic|public trans(?:it|port)|transportation networks?)\b", re.I,
 )
+ROAD_GRAPH_TOPIC = re.compile(
+    r"图论|图算法|最短(?:路|路径)|最小出行成本|路网(?:连通性|韧性)|交通(?:流量)?分配|"
+    r"\b(?:graph.theor\w+|graph algorithms?|shortest paths?|minimum.cost path|traffic assignment|"
+    r"network (?:connectivity|resilience|vulnerability))\b", re.I,
+)
+ROAD_GRAPH_EVIDENCE = re.compile(
+    r"图论|最短(?:路|路径)|交通(?:流量)?分配|可达性|连通性|路网韧性|道路关键性|"
+    r"\b(?:graph.theor\w+|shortest paths?|routing|accessibility|traffic assignment|connectivity|"
+    r"resilience|vulnerability|critical (?:road|link|segment)|network flow)\b", re.I,
+)
+
+
+def road_graph_subject(text):
+    return bool(ROAD_EVIDENCE.search(text) and ROAD_GRAPH_TOPIC.search(text))
+
+
+def road_graph_source(source):
+    text = f"{source.get('title', '')} {source.get('abstract') or ''}"
+    return bool(ROAD_EVIDENCE.search(text) and ROAD_GRAPH_EVIDENCE.search(text))
+
+
 APPLICATION_REQUEST = re.compile(
     r"实际(?:用|运用|使用|应用)|应用案例|(?:用|使用|运用).{0,42}解决|"
     r"\b(?:real.world|practical applications?|case studies|applied .{0,45} to solve)\b", re.I,
@@ -239,7 +260,7 @@ def source_sort_key(item, prefer_recent):
     )
 
 
-def rank_sources(collected, terms, year_range, prefer_recent, graph_algorithms=(), *, road_domain=False):
+def rank_sources(collected, terms, year_range, prefer_recent, graph_algorithms=(), *, road_domain=False, road_graph=False):
     by_work = {}
     for provider, article in collected:
         key = work_key(article)
@@ -247,6 +268,8 @@ def rank_sources(collected, terms, year_range, prefer_recent, graph_algorithms=(
                 and year_matches(publication_year(article), year_range)):
             continue
         if road_domain and not ROAD_EVIDENCE.search(f"{article['title']} {article.get('abstract') or ''}"):
+            continue
+        if road_graph and not road_graph_source(article):
             continue
         relevance = score_article(article, terms)
         if graph_algorithms:
@@ -278,7 +301,8 @@ def rank_sources(collected, terms, year_range, prefer_recent, graph_algorithms=(
     return first_matches + [item for item in ranked if item not in first_matches]
 
 
-def search_external_literature(question, profile, *, year_range=None, prefer_recent=False, force=False, public_data=False):
+def search_external_literature(question, profile, *, year_range=None, prefer_recent=False, force=False, public_data=False,
+                               supporting=False):
     """Return public metadata, applying an optional inclusive publication-year range."""
     year_range = year_range if year_range and any(year is not None for year in year_range) else None
     result = {"research": False, "queries": [], "sources": [], "errors": [], "year_range": year_range}
@@ -303,6 +327,7 @@ def search_external_literature(question, profile, *, year_range=None, prefer_rec
     queries = graph_queries(question, plan["queries"], topics)
     applications = graph_application_request(question)
     road_domain = bool(topics == {"dijkstra"} and ROAD_INTENT.search(folded))
+    road_graph = supporting and road_graph_subject(question)
     if road_domain:
         domain_queries = [query for query in queries if query.isascii() and ROAD_INTENT.search(query)]
         queries = list(dict.fromkeys([*domain_queries, "dijkstra shortest path road network routing",
@@ -314,6 +339,10 @@ def search_external_literature(question, profile, *, year_range=None, prefer_rec
         queries = list(dict.fromkeys([
             "breadth-first search algorithm applied case study", planned_query,
         ]))
+    if road_graph and not (road_domain or topics):
+        # Keep the domain in every query even if translation or query planning drifts.
+        queries = ["urban road network shortest path accessibility traffic assignment",
+                   "urban road network connectivity resilience graph theory"]
     if public_data and not (applications or road_domain or topics):
         broad = queries[0]
         qualified = next((query for query in queries[1:] if re.search(r"\b(?:public|open)\b|公开|开放", query, re.I)), "")
@@ -326,7 +355,7 @@ def search_external_literature(question, profile, *, year_range=None, prefer_rec
     jobs = [(provider, query) for query in queries for provider in PROVIDERS]
     collected = []
     errors = []
-    limit = PER_PROVIDER_FILTERED if year_range or prefer_recent or applications or road_domain or public_data else PER_PROVIDER
+    limit = PER_PROVIDER_FILTERED if year_range or prefer_recent or applications or road_domain or road_graph or public_data else PER_PROVIDER
     with ThreadPoolExecutor(max_workers=3) as pool:
         # Submit in parallel, then consume in request order so ties and errors are stable.
         futures = [
@@ -344,7 +373,7 @@ def search_external_literature(question, profile, *, year_range=None, prefer_rec
                 article = article_record(provider, raw)
                 if article:
                     collected.append((provider, article))
-    ranked = rank_sources(collected, terms, year_range, prefer_recent, topics, road_domain=road_domain)
+    ranked = rank_sources(collected, terms, year_range, prefer_recent, topics, road_domain=road_domain, road_graph=road_graph)
     if applications:
         ranked.sort(key=lambda item: not bool(graph_application_passage(item[1])))
     if public_data:

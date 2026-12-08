@@ -459,6 +459,115 @@ class ResearchQualityTests(unittest.TestCase):
         self.assertIn("地铁客流预测", fetch.call_args.args[0])
         self.assertNotIn("无人机", fetch.call_args.args[0])
 
+    def test_evidence_follow_up_keeps_road_topic_and_only_reports_supported_passages(self):
+        question = "你得到这些结论的依据是什么，给我几篇支撑你的依据的论文"
+        topic = "城市道路交通规划与计算机里面的图论之间有什么联系"
+        previous = {"kind": "general", "answer": "最短路可以计算小区到医院的可达性。"}
+        passage = "We used shortest path routing on the urban road network to estimate hospital accessibility."
+        sources = [
+            {"id": "EXT-1", "title": "How to make a lasting impression with your paper?", "abstract": "Writing tips."},
+            {"id": "EXT-2", "title": "Urban road network accessibility", "abstract": passage},
+            {"id": "EXT-3", "title": "Arctic route planning with shortest paths", "abstract": "Ship routes through sea ice."},
+            {"id": "EXT-4", "title": "Shortest paths in urban traffic assignment", "abstract": ""},
+        ]
+        online = Mock(return_value={"sources": sources})
+        profile = SimpleNamespace(provider="deepseek")
+        verdict = {"papers": [{"id": "EXT-2", "relevant": True,
+                              "quotes": {"能支撑前文哪一点的摘要原句": passage}}]}
+        with patch("research_deliverables.review_json", return_value=verdict) as reviewer:
+            result = self.ask(question, profile=profile, recent=[{"question": topic, "response": previous}],
+                              external_fetcher=online)
+        self.assertIn(topic, online.call_args.args[0])
+        self.assertNotIn(question, online.call_args.args[0])
+        self.assertTrue(online.call_args.kwargs["supporting"])
+        self.assertIn(previous["answer"], reviewer.call_args.args[2])
+        self.assertEqual([source["id"] for source in result["external_sources"]], ["EXT-2", "EXT-4"])
+        self.assertIn(passage, result["answer"])
+        self.assertIn("待核对", result["answer"])
+
+    def test_generic_evidence_follow_up_inherits_subject_and_excludes_unreviewed_sources(self):
+        topic = "校园食堂怎样根据天气估计客流？"
+        previous = {"kind": "general", "answer": "降雨量可以试作客流预测的特征。"}
+        online = Mock(return_value={"sources": [{"id": "EXT-1", "title": "Algebra basics", "abstract": "An algebra textbook."}]})
+        with patch("research_deliverables.review_json", return_value={}):
+            result = self.ask("给我找几篇支持你的说法的论文", profile=SimpleNamespace(provider="deepseek"),
+                              recent=[{"question": topic, "response": previous}], external_fetcher=online)
+        self.assertIn(topic, online.call_args.args[0])
+        self.assertEqual(result["external_sources"], [])
+        self.assertIn("没有找到能核对", result["notice"])
+
+    def test_explicit_concept_mapping_answers_without_triggering_literature(self):
+        fetch = Mock()
+        question = "计算机里面的最短路算法对应城市道路交通规划的什么概念"
+        recent = [{"question": "查找道路规划相关论文", "response": {"kind": "external", "external_sources": [
+            {"id": "EXT-1", "title": "Traffic assignment", "abstract": ""}]}}]
+        reply = self.ask(question, recent=recent, external_fetcher=fetch, library_fetcher=fetch)
+        self.assertIn("最小出行成本", reply["answer"])
+        self.assertIn("可达性", reply["answer"])
+        with patch.object(app, "generate", return_value=("先界定评价目标，再对齐概念。", "")):
+            reply = self.ask("生态学的物种丰富度对应数据科学里的什么概念？",
+                             profile=SimpleNamespace(provider="deepseek"), external_fetcher=fetch)
+        self.assertEqual(reply["context"]["route"], "general")
+        self.assertIn("评价目标", reply["answer"])
+        fetch.assert_not_called()
+
+    def test_screening_and_outline_answer_follows_the_two_requested_tasks(self):
+        question = "医生想知道哪张 CT 切片值得再看，和想把可疑区域的边缘描出来，分别是什么任务？"
+        online = Mock()
+        with patch.object(app, "generate") as generate:
+            reply = self.ask(question, profile=SimpleNamespace(provider="deepseek"), external_fetcher=online)
+        self.assertEqual(reply["mode"], "concept")
+        detail = reply["alignment_detail"]
+        self.assertEqual([row["task"] for row in detail["rows"]], ["切片级分类或排序", "图像分割"])
+        self.assertNotIn("面积", detail.get("example", ""))
+        self.assertNotIn("guidance", reply)
+        online.assert_not_called()
+        generate.assert_not_called()
+
+    def test_slice_label_follow_up_answers_directly_and_keeps_ct_for_source_requests(self):
+        question = "医生想知道哪张 CT 切片值得再看，和想把可疑区域的边缘描出来，分别是什么任务？"
+        recent = [{"question": question, "response": self.ask(question)}]
+        follow_up = "如果我手里只有切片级标签，可以先做哪一步？"
+        online = Mock(return_value={"sources": []})
+        library = Mock()
+        with patch.object(app, "generate") as generate:
+            reply = self.ask(follow_up, recent=recent, profile=SimpleNamespace(provider="deepseek"),
+                             external_fetcher=online, library_fetcher=library)
+        self.assertEqual(reply["context"]["anchor_turns_back"], 1)
+        for phrase in ("切片级筛查", "按患者划分", "未标注", "轮廓或掩膜"):
+            self.assertIn(phrase, reply["answer"])
+        generate.assert_not_called()
+        online.assert_not_called()
+        library.assert_not_called()
+        self.ask("给我几篇支持你的说法的论文", recent=[*recent, {"question": follow_up, "response": reply}],
+                 external_fetcher=online)
+        self.assertIn(question, online.call_args.args[0])
+        self.assertIn(follow_up, online.call_args.args[0])
+
+    def test_short_data_revisions_share_context_across_fields_and_explicit_switch_is_respected(self):
+        cases = (
+            ("我想根据每小时的订单记录预测食堂明天的客流。", "现在手里只剩两周数据，怎么验证？", "食堂"),
+            ("我想判断校园书店调整陈列后销量变化，只有每天的销量记录。", "如果我只有少量数据，可以先做哪一步？", "书店"),
+            ("我有瓷砖照片，想先筛掉完好的图再描裂纹边界。", "如果只有整图级标注，可以先做什么？", "瓷砖"),
+        )
+        online = Mock(return_value={"sources": []})
+        for topic, question, keyword in cases:
+            with self.subTest(topic=topic):
+                recent = [{"question": topic, "response": {"kind": "general", "answer": "先定义研究目标。"}}]
+                profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+                with patch.object(app, "generate", return_value=("先按观测对象做独立核对。", "")) as generate:
+                    reply = self.ask(question, recent=recent, profile=profile, external_fetcher=online)
+                self.assertTrue(reply["context"]["follow_up"])
+                if keyword == "瓷砖":
+                    self.assertIn("图像级筛查", reply["answer"])
+                    self.assertNotIn("按患者", reply["answer"])
+                else:
+                    self.assertIn(keyword, generate.call_args.args[2])
+                online.assert_not_called()
+        self.ask("换个话题，找几篇校园通勤的论文", recent=recent, external_fetcher=online)
+        self.assertIn("校园通勤", online.call_args.args[0])
+        self.assertNotIn("瓷砖", online.call_args.args[0])
+
     def test_demo_moves_from_clinical_goal_to_method_and_supporting_sources(self):
         alignment_question = ("老师让我在腹部 CT 上把肝脏找出来，后来又说要沿着边缘勾一圈，用来量每张切片上的面积。"
                               "组里有人建议用目标检测，给肝脏画个框。这样够用吗？模型最后应该给我什么？")

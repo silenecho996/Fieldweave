@@ -53,6 +53,23 @@ class ExternalQueryTests(unittest.TestCase):
 
 
 class ExternalSearchTests(unittest.TestCase):
+    def test_road_evidence_search_replaces_off_topic_planner_and_filters_candidates(self):
+        def fake_fetch(provider, query, limit):
+            self.assertIn("urban road network", query)
+            if provider != "Crossref":
+                return []
+            return [{"title": [title], "DOI": f"10.1000/{index}", "abstract": abstract}
+                    for index, (title, abstract) in enumerate((
+                        ("How to write a paper", "Manuscript presentation."),
+                        ("Arctic routing with shortest paths", "Shipping in sea ice."),
+                        ("Urban road network connectivity", "Graph theory measures network connectivity."),
+                    ))]
+        with patch("external_search.generate", return_value=('{"queries":["how to write a paper"]}', "")), \
+                patch("external_search.fetch_records", side_effect=fake_fetch):
+            result = search_external_literature("城市道路交通规划与图论有什么联系", SimpleNamespace(provider="deepseek"),
+                                                force=True, supporting=True)
+        self.assertEqual([source["title"] for source in result["sources"]], ["Urban road network connectivity"])
+
     def test_search_returns_deduplicated_public_sources(self):
         profile = SimpleNamespace(provider="deepseek")
 

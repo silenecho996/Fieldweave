@@ -1,6 +1,7 @@
 """Explanatory examples for the three demonstrated concept alignments."""
 
 from collections import defaultdict
+import re
 
 
 IMAGING_ROWS = (
@@ -48,6 +49,23 @@ PUBLIC_HEALTH_COMPARISON = {
     "example": "例如，「预计下周报告 100 例」是病例数预测，「估计上周的 Rt 高于 1」是对传播强度的判断。这两个结论各有自己的不确定性。",
     "boundary": "估计 Rt 还需要合适的传播间隔分布，并应检查病例的时间口径和报告延迟。如果只有按周汇总的数据，要选能处理周度数据的方法，避免直接当成每日数据。",
 }
+
+
+def slice_screening_detail(question, available_ids):
+    if not (re.search(r"(?:哪[些几张]|哪些).{0,9}切片.{0,14}(?:值得|需要|优先|可疑|复核|再看)", question)
+            and re.search(r"轮廓|边缘|边界", question) and re.search(r"分别|和|以及|区别", question)
+            and not re.search(r"定位|画框|大致位置|面积|体积", question)):
+        return None
+    return {
+        "heading": "筛选切片用分类，勾画边缘用分割",
+        "explanation": "判断哪张切片值得复核，是切片级分类或排序。描出同一张切片上可疑区域的边缘，是图像分割。",
+        "rows": [
+            {"goal": "找出值得复核的切片", "task": "切片级分类或排序", "output": "每张切片的类别或可疑分数", "entry_ids": []},
+            {"goal": "勾画可疑区域的边缘", "task": "图像分割", "output": "像素级掩膜或轮廓",
+             "entry_ids": [entry_id for entry_id in IMAGING_ROWS[0][3] if entry_id in available_ids]},
+        ],
+        "boundary": "一张切片的标签可以说明它是否可疑。要监督模型勾画边缘，还需要轮廓或掩膜标注。",
+    }
 
 
 def alignment_detail(results, available_ids, *, focused=False):
