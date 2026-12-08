@@ -980,17 +980,29 @@ def curated_method_answer(question, methods, guidance):
     if not methods:
         return ""
     method = (result_names_in(question, methods) or result_names_in(guidance, methods) or methods)[0]
-    if not method.get("definition") or not method.get("rationale"):
+    if not method.get("rationale") or not (overview := method.get("definition") or method.get("scenario")):
         return ""
     cite = f" [{method['entry_id']}]"
-    sections = [f"### 首选基线 · {method['method']}", method["definition"],
+    title = "首选基线" if method.get("definition") else "可参考的方法"
+    sections = [f"### {title} · {method['method']}", overview,
                 "**匹配依据**\n\n" + method["rationale"] + cite]
     steps = method.get("first_steps") or []
     if steps:
         checklist = "\n".join(f"{index}. {step}" for index, step in enumerate(steps, 1))
         sections.append("**准备数据、实施与验证**\n\n" + checklist)
+    elif conditions := method.get("conditions"):
+        sections.append("**需要满足的条件**\n\n" + conditions + cite)
     if method.get("limitations"):
         sections.append("**适用边界**\n\n" + method["limitations"] + cite)
+    if method["entry_id"] == "MED-01":
+        choices = {
+            "MED-07": "可在同一批留出患者上比较二维 TransUNet，先核对预训练和 CT 预处理设置。",
+            "MED-08": "需要利用层间信息时，再评估三维 UNETR。它需要有空间对应关系的 CT 体数据与器官标签。",
+        }
+        alternatives = [f"- {choices[item['entry_id']]} [{item['entry_id']}]" for item in methods
+                        if item["entry_id"] in choices]
+        if alternatives:
+            sections.append("**可比较的方法**\n\n" + "\n".join(alternatives))
     return "\n\n".join(sections)
 
 
@@ -1067,7 +1079,8 @@ def adaptive_knowledge_reply(result, question, profile, recent, evidence, retrie
         except (ModelError, ValueError, TypeError, RecursionError):
             pass
     # Keep the main explanation usable when only a small portion of a model draft survives.
-    if guidance_verifier and substantial and short and (result.get("guidance") or result["answer"]):
+    partial = bool(review.get("partial_claims"))
+    if substantial and (partial or guidance_verifier and short) and (result.get("guidance") or result["answer"]):
         if result["mode"] == "method":
             fallback = curated_method_answer(question, result["results"], result.get("guidance", ""))
             if (fallback and answer_respects_geometry(question, fallback)

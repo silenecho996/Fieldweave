@@ -393,6 +393,29 @@ class ResearchQualityTests(unittest.TestCase):
                     self.assertIn("按患者划分", reply["answer"])
                     self.assertIn("Dice", reply["answer"])
 
+    def test_long_partial_review_keeps_a_structured_method_reply_and_separate_proof(self):
+        profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+        examples = (
+            ("MED", "我有腹部 CT 切片和人工标注，想自动勾出肝脏轮廓，可以参考哪些方法？", "MED-01",
+             ("只有框或切片标签时", "按患者划分", "Dice", "二维 TransUNet", "三维 UNETR")),
+            ("FIN", "有历史借款人的资料和违约标签。想估计新申请人的违约概率，可以参考什么方法？", "FIN-01",
+             ("逻辑回归", "申请时间", "观察期完整")),
+        )
+        for case, question, entry_id, expected in examples:
+            with self.subTest(case=case):
+                claims = [{"claim": f"这是逐条审核之后的片段 {index}，这里是一段内容较长的核对摘要",
+                           "source": entry_id, "quote": "知识库摘录"} for index in range(20)]
+                draft = f"模型生成的草稿 [{entry_id}]。\n{app.GUIDANCE_MARKER}\n先核对现有记录的标注口径。"
+                with patch.object(app, "generate", return_value=(draft, "")), patch.object(
+                        app, "verify_claims", return_value={"status": "insufficient", "partial_claims": claims}):
+                    reply = self.ask(question, case=case, profile=profile, claim_verifier=lambda *_: None,
+                                     guidance_verifier=lambda *_: True)
+                self.assertEqual(reply["verification"]["partial_claims"], claims)
+                self.assertNotIn("逐条审核之后的片段", reply["answer"])
+                self.assertIn("匹配依据", reply["answer"])
+                for phrase in expected:
+                    self.assertIn(phrase, reply["answer"])
+
     def test_method_retries_once_on_model_output_limit_without_showing_incomplete_text(self):
         profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
         draft = f"{UNET_CLAIM} [MED-01]。"
