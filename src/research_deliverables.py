@@ -15,7 +15,11 @@ WORKED_EXAMPLE = re.compile(
 )
 VALIDATION_PURPOSE = re.compile(r"验证|回测|评估|训练|测试集|模拟|计算(?!机)|推导|\b(?:validat\w*|backtest|evaluat\w*|calculat\w*)\b", re.I)
 VALIDATION_PLAN = re.compile(
-    r"(?:如何|怎样|怎么|应该|该如何|该怎样|请.{0,6}(?:设计|安排|说明|分别)).{0,14}"
+    r"(?:如何|怎样|怎么|应该|该如何|该怎样|请.{0,6}(?:设计|安排|说明|分别))"
+    # A standalone request to choose a method should reach the knowledge router.
+    r"(?!\s*(?:先)?(?:采用|选用|使用|选择|选|用)\s*(?:什么|哪(?:一种|一类|个|种|类))\s*"
+    r"(?:验证|评估|回测|测试)\s*(?:方法|模型|算法)(?:更合适|比较合适|合适|好)?\s*(?:[？?。！!，,；;]|$))"
+    r".{0,14}"
     r"(?:做验证|验证|评估|回测|选阈值|最终测试|划分.{0,8}(?:训练|数据|测试))|"
     r"(?:验证|评估|回测|抽样|测试|指标)(?:方案|方式|步骤|流程|结果)?(?:要|该|应该)?(?:怎么|如何|怎样)(?:改|做|分|选|比|汇报|报告)|"
     r"\b(?:how (?:can|do|should) (?:i|we) (?:evaluate|validate|backtest|test)|"

@@ -33,6 +33,21 @@ class ResearchQualityTests(unittest.TestCase):
         question = "腹部 CT 肝脏分割有哪些方法可以参考？"
         return [{"question": question, "response": self.ask(question)}]
 
+    def test_choosing_an_evaluation_method_preserves_knowledge_routing(self):
+        for question, case_code, entry_id in (
+            ("假设股市暴跌，想测算投资组合损失和流动性缺口，应该用什么评估方法？", "FIN", "FIN-10"),
+            ("根据按日新增病例估计传播强度，应该选用哪种评估方法？", "EPI", "EPI-07"),
+        ):
+            with self.subTest(question=question):
+                result = self.ask(question)
+                self.assertEqual(result["context"]["route"], "knowledge")
+                self.assertEqual(result["retrieval_case"], case_code)
+                self.assertEqual(result["results"][0]["entry_id"], entry_id)
+
+    def test_request_to_validate_an_existing_model_still_gets_a_plan(self):
+        result = self.ask("已经训练了肝脏分割 U-Net，应该如何评估模型？")
+        self.assertEqual(result["context"]["deliverable"], "validation_plan")
+
     def test_local_method_response_includes_definition_and_grounded_starting_steps(self):
         method = self.ask("U-Net 在腹部 CT 肝脏分割中可用作基线吗？")
         candidate = next(item for item in method["results"] if item["entry_id"] == "MED-01")
