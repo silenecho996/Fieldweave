@@ -1484,7 +1484,8 @@ function markdownForTurn(turn, level = "##") {
   if (!payload) return lines.join("\n").trim();
   const overview = localReplyOverview(payload);
   if (payload.answer || overview) lines.push(level + "# 回答", "", payload.answer || overview, "");
-  if (payload.notice) lines.push(payload.notice, "");
+  const notice = replyNotice(payload);
+  if (notice) lines.push(notice, "");
   const period = literaturePeriod(payload);
   if (period) lines.push("公开文献发表年份 " + period, "");
   const results = (payload.results || []).slice(overview ? 1 : 0);
@@ -1716,15 +1717,10 @@ const compareMeta = byId("compare-meta");
 let compareEntries = [];
 let compareSelected = new Set();
 let compareMarkdown = "";
+let compareRevision = 0;
 
 function compareCaseLabel() {
-  return cases.find((item) => item.code === compareCase.value)?.label || compareCase.value;
-}
-
-function compareOption(value, label) {
-  const node = element("option", "", label);
-  node.value = value;
-  return node;
+  return caseLabel(compareCase.value);
 }
 
 function compareMatches(entry) {
@@ -1738,9 +1734,13 @@ function updateCompareAvailability() {
   for (const input of compareList.querySelectorAll("input[type=checkbox]")) {
     input.disabled = !input.checked && compareSelected.size >= 5;
   }
-  compareMeta.textContent = compareSelected.size
-    ? `已选 ${compareSelected.size} 个 · ${compareCaseLabel()}`
-    : "选择 2 至 5 个方法生成对比表和综述大纲";
+  if (compareSelected.size === 1) {
+    compareMeta.textContent = "已选 1 个，再选 1 个显示对比";
+  } else {
+    compareMeta.textContent = compareSelected.size
+      ? `已选 ${compareSelected.size} 个 · ${compareCaseLabel()}`
+      : "选择 2 至 5 个方法生成对比表和综述大纲";
+  }
 }
 
 function renderCompareList() {
@@ -1758,6 +1758,7 @@ function renderCompareList() {
     input.checked = compareSelected.has(entry.entry_id);
     input.disabled = !input.checked && compareSelected.size >= 5;
     input.addEventListener("change", () => {
+      const hadComparison = compareSelected.size >= 2;
       if (input.checked) {
         if (compareSelected.size >= 5) {
           input.checked = false;
@@ -1769,6 +1770,9 @@ function renderCompareList() {
       }
       updateCompareAvailability();
       renderComparePreview();
+      if (hadComparison !== (compareSelected.size >= 2)) {
+        input.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     });
     const main = element("span", "compare-item-main");
     main.append(
@@ -1982,9 +1986,8 @@ function renderComparePreview() {
   const selected = compareEntries.filter((entry) => compareSelected.has(entry.entry_id));
   compareExport.disabled = selected.length < 2;
   if (selected.length < 2) {
-    compareTable.replaceChildren(element("p", "file-empty", "选择至少 2 个方法查看对比表"));
-    byId("compare-outline").replaceChildren(
-      element("p", "file-empty", "选择至少 2 个方法后生成对比表和综述大纲。"));
+    compareTable.replaceChildren();
+    compareOutline.replaceChildren();
     compareMarkdown = "";
     return;
   }
@@ -2017,30 +2020,44 @@ function renderComparePreview() {
 }
 
 async function loadCompareEntries() {
+  const revision = ++compareRevision;
   compareEntries = [];
   compareSelected = new Set();
   compareList.replaceChildren(element("p", "file-empty", "正在读取知识库…"));
-  compareTable.replaceChildren();
-  compareOutline.textContent = "";
-  compareExport.disabled = true;
+  updateCompareAvailability();
+  renderComparePreview();
   try {
     const data = await request("/api/knowledge?case=" + encodeURIComponent(compareCase.value));
+    if (revision !== compareRevision) return;
     compareEntries = data.entries;
     renderCompareList();
     renderComparePreview();
   } catch (error) {
+    if (revision !== compareRevision) return;
     compareList.replaceChildren(element("p", "file-empty", error.message));
   }
 }
 
-function openCompare() {
+async function openCompare() {
   if (!ready || busy) return;
-  compareCase.replaceChildren(...cases.map((item) => compareOption(item.code, item.label)));
-  compareCase.value = cases.some((item) => item.code === active.case_code)
-    ? active.case_code : cases[0]?.code || "";
+  const dialog = byId("compare-dialog");
+  const revision = ++compareRevision;
+  fillLiteratureTopicSelect(compareCase, compareCase.value || lastLiteratureCase || active.case_code);
   compareFilter.value = "";
-  if (!byId("compare-dialog").open) byId("compare-dialog").showModal();
-  loadCompareEntries();
+  compareSelected = new Set();
+  compareEntries = [];
+  compareList.replaceChildren(element("p", "file-empty", "正在读取研究主题…"));
+  updateCompareAvailability();
+  renderComparePreview();
+  if (!dialog.open) dialog.showModal();
+  try {
+    await loadLiteratureTopics();
+  } catch (error) {
+    if (revision === compareRevision && dialog.open) note("无法刷新研究主题。" + error.message);
+  }
+  if (!dialog.open) return;
+  fillLiteratureTopicSelect(compareCase, compareCase.value);
+  if (revision === compareRevision) loadCompareEntries();
 }
 
 function downloadComparison() {

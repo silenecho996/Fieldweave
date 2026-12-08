@@ -32,6 +32,22 @@ test("model fallback still shows curated concept and method explanations", () =>
   assert.equal(runtime.localReplyOverview({ ...concept, background_only: true }), "");
 });
 
+test("evidence count distinguishes linked papers from knowledge records", () => {
+  const runtime = vm.createContext({});
+  vm.runInContext(sourceBetween("app-chat.js", "function countLinkedPapers", "function evidenceDrawer"), runtime);
+  const paper = (title, ...urls) => ({ title, urls: urls.map((url) => new URL(url)) });
+  const items = [{entry_id: "MED-01"}, {entry_id: "MED-07"}, {entry_id: "MED-10"}];
+  const refs = new Map([
+    ["MED-01", {papers: [paper("U-Net", "https://doi.org/10.48550/arxiv.1505.04597")] }],
+    ["MED-07", {papers: [paper("TransUNet（2021）", "https://doi.org/10.48550/arxiv.2102.04306"),
+      paper("Free-text note")]}],
+    ["MED-10", {papers: [paper("Alternate title", "https://arxiv.org/abs/1505.04597v2"),
+      paper("TransUNet (2021)", "https://example.org/transunet"),
+      paper("Deep Residual Learning", "https://doi.org/10.1109/cvpr.2016.90")] }],
+  ]);
+  assert.equal(runtime.countLinkedPapers(items, refs), 3);
+});
+
 function workspace() {
   const first = { question: "原来的问题", caseCode: "MED", response: { answer: "旧回答" } };
   const other = { question: "另一个聊天", caseCode: "MED", response: { answer: "独立回答" } };

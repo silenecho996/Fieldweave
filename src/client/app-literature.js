@@ -27,7 +27,10 @@ const candidatesHint = byId("candidates-hint");
 const candidateTopicFilter = byId("candidate-topic-filter");
 let pendingCandidateIds = [];
 let candidateItems = [];
+let builtinResearchTopics = [];
 let literatureTopics = [];
+let literatureTopicsRequest = 0;
+let literatureTopicsRevision = 0;
 let editingLiteratureTopic = null;
 let savingLiteratureTopic = false;
 let literatureOpenRevision = 0;
@@ -45,8 +48,16 @@ let appliedLiteratureFilter = "";
 const LITERATURE_PAGE_SIZE = 30;
 
 async function loadLiteratureTopics() {
+  const revision = ++literatureTopicsRequest;
   const data = await request("/api/literature/topics");
-  literatureTopics = data.topics;
+  if (revision < literatureTopicsRevision) return;
+  literatureTopicsRevision = revision;
+  builtinResearchTopics = data.built_in || [];
+  literatureTopics = data.topics || [];
+}
+
+function researchTopics() {
+  return [...(builtinResearchTopics.length ? builtinResearchTopics : cases), ...literatureTopics];
 }
 
 function fillLiteratureTopicSelect(select, current, { all = "", disabledCode } = {}) {
@@ -58,7 +69,7 @@ function fillLiteratureTopicSelect(select, current, { all = "", disabledCode } =
     return node;
   };
   const options = all ? [option({ code: "", label: all })] : [];
-  options.push(...cases.map(option));
+  options.push(...(builtinResearchTopics.length ? builtinResearchTopics : cases).map(option));
   if (literatureTopics.length) {
     const group = element("optgroup", "");
     group.label = "自定义主题";
@@ -92,7 +103,7 @@ function showLiteratureTopicForm(topic = null, visible = true) {
 
 function literatureTopicDestination(article) {
   const current = literatureCase.value;
-  if (![...cases, ...literatureTopics].some((item) => item.code !== current)) return null;
+  if (!researchTopics().some((item) => item.code !== current)) return null;
   const form = element("form", "literature-topic-file");
   const select = element("select", "");
   select.setAttribute("aria-label", "保存到哪个主题");
@@ -632,6 +643,7 @@ literatureTopicForm.addEventListener("submit", async (event) => {
     const { topic } = await request("/api/literature/topics", {
       code: editingLiteratureTopic?.code, label: literatureTopicName.value, query: literatureTopicQuery.value,
     });
+    literatureTopicsRevision = ++literatureTopicsRequest;
     const index = literatureTopics.findIndex((item) => item.code === topic.code);
     if (index < 0) literatureTopics.push(topic);
     else literatureTopics[index] = topic;
@@ -820,8 +832,7 @@ literatureGenerate.addEventListener("click", () => {
 });
 
 function caseLabel(code) {
-  return cases.find((item) => item.code === code)?.label
-    || literatureTopics.find((item) => item.code === code)?.label || code;
+  return researchTopics().find((item) => item.code === code)?.label || code;
 }
 
 let candidateEditing = null;
@@ -1177,6 +1188,7 @@ let knowledgeEntries = [];
 let knowledgeCoverage = [];
 let knowledgeEditing = null;
 let knowledgeTask = null;
+let knowledgeRequest = 0;
 
 async function openKnowledge({ caseCode = "", taskKey = "" } = {}) {
   if (!ready || busy) return;
@@ -1192,6 +1204,8 @@ async function openKnowledge({ caseCode = "", taskKey = "" } = {}) {
 }
 
 async function loadKnowledge(caseCode = knowledgeCase.value) {
+  const revision = ++knowledgeRequest;
+  const previousCase = knowledgeCase.value;
   byId("knowledge-task-filter").hidden = true;
   knowledgeMeta.textContent = "正在读取…";
   knowledgeList.replaceChildren(element("p", "file-empty", "正在读取知识库…"));
@@ -1199,15 +1213,18 @@ async function loadKnowledge(caseCode = knowledgeCase.value) {
   try {
     const [data, coverage] = await Promise.all([
       request("/api/knowledge?include_inactive=1"),
-      request("/api/coverage"),
+      request("/api/coverage?include_topics=1"),
       loadLiteratureTopics(),
     ]);
-    fillLiteratureTopicSelect(knowledgeCase, caseCode, { all: "全部主题" });
+    if (revision !== knowledgeRequest || !knowledgeDialog.open) return;
+    const current = knowledgeCase.value;
+    fillLiteratureTopicSelect(knowledgeCase, current === previousCase ? caseCode : current, { all: "全部主题" });
     knowledgeEntries = data.entries;
     knowledgeCoverage = coverage.cases || [];
     renderKnowledgeCoverage();
     renderKnowledge();
   } catch (error) {
+    if (revision !== knowledgeRequest || !knowledgeDialog.open) return;
     knowledgeMeta.textContent = error.message;
     knowledgeList.replaceChildren(element("p", "file-empty", error.message));
     knowledgeCoverageEl.replaceChildren(element("p", "coverage-empty", error.message));
@@ -1247,22 +1264,27 @@ function renderCoverage(container, caseFilter, casesData, onTask) {
   container.replaceChildren(...casesToShow.map((item) => {
     const block = element("section", "coverage-case");
     const head = element("div", "coverage-case-head");
+    const tasks = item.tasks || [];
     head.append(
       element("strong", "", item.label + " · " + item.code),
-      element("span", "coverage-case-meta",
-        `覆盖 ${Math.round((item.coverage || 0) * 100)}% · 缺口 ${item.gaps.length} 项`),
+      element("span", "coverage-case-meta", tasks.length
+        ? `覆盖 ${Math.round((item.coverage || 0) * 100)}% · 缺口 ${item.gaps.length} 项`
+        : `${item.count ?? item.entries ?? 0} 条知识条目`),
     );
-    const tasks = element("div", "coverage-tasks");
-    tasks.append(...item.tasks.map((task) => coverageTask(item, task, onTask)));
-    block.append(head, tasks);
+    block.append(head);
+    if (tasks.length) {
+      const taskList = element("div", "coverage-tasks");
+      taskList.append(...tasks.map((task) => coverageTask(item, task, onTask)));
+      block.append(taskList);
+    }
     return block;
   }));
 }
 
 function renderKnowledgeCoverage() {
-  const customTopic = literatureTopics.some((item) => item.code === knowledgeCase.value);
-  knowledgeCoveragePanel.hidden = customTopic;
-  if (customTopic) {
+  const unavailable = knowledgeCase.value && !knowledgeCoverage.some((item) => item.code === knowledgeCase.value);
+  knowledgeCoveragePanel.hidden = Boolean(unavailable);
+  if (unavailable) {
     knowledgeCoverageEl.replaceChildren();
     knowledgeCoveragePanel.open = false;
     return;
@@ -1278,7 +1300,8 @@ function knowledgeMatches(entry) {
   if (!knowledgeShowInactive.checked && !entry.active) return false;
   const needle = knowledgeFilter.value.trim().toLowerCase();
   if (!needle) return true;
-  return [entry.entry_id, entry.method, entry.concept, entry.scenario, entry.case_name]
+  return [entry.entry_id, entry.method, entry.concept, entry.scenario, entry.case_name,
+    ...(entry.topic_codes || []).map(caseLabel)]
     .join(" ").toLowerCase().includes(needle);
 }
 
@@ -1323,14 +1346,15 @@ function knowledgeEntryDetails(entry, title) {
 
 function renderKnowledge() {
   const caseCode = knowledgeCase.value;
-  const topic = literatureTopics.find((item) => item.code === caseCode);
-  const scopedEntries = caseCode ? knowledgeEntries.filter((entry) => entry.case_code === caseCode) : knowledgeEntries;
+  const topic = researchTopics().find((item) => item.code === caseCode);
+  const scopedEntries = caseCode
+    ? knowledgeEntries.filter((entry) => (entry.topic_codes || [entry.case_code]).includes(caseCode)) : knowledgeEntries;
   const local = scopedEntries.filter((entry) => entry.origin === "local").length;
   const inactive = scopedEntries.filter((entry) => !entry.active).length;
-  knowledgeMeta.textContent = (topic ? `${topic.label} · 已入库 ${local} 条` :
+  knowledgeMeta.textContent = (topic ? `${topic.label} · 已入库 ${scopedEntries.length - inactive} 条` :
     `原始 ${scopedEntries.length - local} 条 · 工作台 ${local} 条`) + ` · 停用 ${inactive} 条`;
   const selectedCase = knowledgeCoverage.find((item) => item.code === knowledgeTask?.caseCode);
-  const task = selectedCase?.tasks.find((item) => item.key === knowledgeTask.key);
+  const task = selectedCase?.tasks?.find((item) => item.key === knowledgeTask.key);
   const ids = task ? new Set(task.entry_ids) : null;
   const visible = scopedEntries.filter((entry) => (!ids || ids.has(entry.entry_id)) && knowledgeMatches(entry));
   for (const row of knowledgeCoverageEl.querySelectorAll("[data-coverage-task]")) {
@@ -1370,9 +1394,10 @@ function renderKnowledge() {
         entry.origin === "base" ? "原始" : "工作台"),
     );
     if (!entry.active) title.append(" ", element("span", "knowledge-status", "已停用"));
+    const topics = entry.topic_codes?.length ? entry.topic_codes.map(caseLabel).join(" / ") : entry.case_name;
     main.append(
       knowledgeEntryDetails(entry, title),
-      element("p", "file-meta", [entry.case_name, entry.concept, entry.scenario]
+      element("p", "file-meta", [topics, entry.concept, entry.scenario]
         .filter(Boolean).join(" · ")),
       element("p", "knowledge-rationale", entry.rationale || ""),
     );

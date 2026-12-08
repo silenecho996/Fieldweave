@@ -370,8 +370,37 @@ class ResearchQualityTests(unittest.TestCase):
                                          claim_verifier=lambda *_: {"claims": []})
                     self.assertIn(f"[{entry_id}]", reply["answer"])
                     self.assertIn(app.method_note(entry_id)["definition"], reply["answer"])
+                    for step in app.method_note(entry_id)["first_steps"]:
+                        self.assertIn(step, reply["answer"])
+                    self.assertIn("适用边界", reply["answer"])
                     self.assertNotIn("未经核对结论", reply["answer"])
                     self.assertEqual(reply["guidance"], guidance)
+
+    def test_short_verified_answer_gets_steps_except_when_user_wants_one_sentence(self):
+        profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+        draft = f"{UNET_CLAIM} [MED-01]。"
+        verdict = {"relevant": True, "complete": True, "unsupported": [], "claims": [
+            {"claim": UNET_CLAIM, "source": "MED-01", "quote": UNET_PASSAGE, "supported": True},
+        ]}
+        with patch.object(app, "generate", return_value=(draft, "")):
+            for question, brief in ((UNET_QUESTION, False), (UNET_QUESTION + "请用一句话回答。", True)):
+                reply = self.ask(question, profile=profile, claim_verifier=lambda *_: verdict,
+                                 guidance_verifier=lambda *_: True)
+                self.assertEqual(reply["verification"]["status"], "checked")
+                if brief:
+                    self.assertEqual(reply["answer"], draft)
+                else:
+                    self.assertIn("按患者划分", reply["answer"])
+                    self.assertIn("Dice", reply["answer"])
+
+    def test_method_retries_once_on_model_output_limit_without_showing_incomplete_text(self):
+        profile = Profile("deepseek", "test-model", "low", "https://example.invalid", "test")
+        draft = f"{UNET_CLAIM} [MED-01]。"
+        with patch.object(app, "generate", side_effect=[app.ModelOutputLimit(), (draft, "")]) as generate:
+            reply = self.ask(UNET_QUESTION, profile=profile, guidance_verifier=lambda *_: True)
+        self.assertIn("准备数据、实施与验证", reply["answer"])
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(generate.call_args.args[0].effort, "none")
 
     def test_source_follow_up_reuses_supporting_links_from_the_previous_method(self):
         for case, topic, expected in (

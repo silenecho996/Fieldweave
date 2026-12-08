@@ -45,7 +45,11 @@ ALIGNMENT_FIELDS = (
     "final_result, status, note, created_at, reviewed_at"
 )
 MAX_ALIGNMENT_RESULT = 256_000
-METHOD_DOC_FIELDS = "id, source, source_label, url, title, text, case_code, fetched_at"
+METHOD_DOC_FIELDS = (
+    "id, source, source_label, url, title, text, case_code, fetched_at,"
+    " (SELECT json_group_array(case_code) FROM method_document_topics"
+    " WHERE document_id=method_documents.id) AS topic_codes"
+)
 METHOD_DOC_RUN_FIELDS = (
     "id, source, case_code, started_at, finished_at, found, created, updated, errors"
 )
@@ -170,6 +174,14 @@ CREATE TABLE IF NOT EXISTS method_documents (
     fetched_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS method_documents_case ON method_documents (case_code, fetched_at DESC);
+CREATE TABLE IF NOT EXISTS method_document_topics (
+    document_id TEXT NOT NULL REFERENCES method_documents(id) ON DELETE CASCADE,
+    case_code TEXT NOT NULL,
+    PRIMARY KEY (document_id, case_code)
+);
+CREATE INDEX IF NOT EXISTS method_document_topics_case ON method_document_topics (case_code, document_id);
+INSERT OR IGNORE INTO method_document_topics (document_id, case_code)
+SELECT id, case_code FROM method_documents;
 CREATE TABLE IF NOT EXISTS method_doc_runs (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
@@ -1415,8 +1427,11 @@ class WorkspaceStore:
                 self._alignment_row(db, alignment_id), include_model=True)
 
     @staticmethod
-    def method_document_view(row, include_text=True):
+    def method_document_view(row, include_text=True, *, case_code=None):
         item = dict(row)
+        item["topic_codes"] = sorted(json.loads(item["topic_codes"]))
+        if case_code:
+            item["case_code"] = case_code
         text = item.pop("text", "")
         if include_text:
             item["text"] = text
@@ -1426,7 +1441,7 @@ class WorkspaceStore:
             item["fetched_at"] / 1e9, timezone.utc).isoformat(timespec="seconds")
         return item
 
-    def method_document(self, document_id):
+    def method_document(self, document_id, case_code=None):
         with self.connect() as db:
             row = db.execute(
                 f"SELECT {METHOD_DOC_FIELDS} FROM method_documents WHERE id=?",
@@ -1434,7 +1449,10 @@ class WorkspaceStore:
             ).fetchone()
         if row is None:
             raise WorkspaceError(404, "找不到这个方法文档。")
-        return self.method_document_view(row)
+        record = self.method_document_view(row, case_code=case_code)
+        if case_code and case_code not in record["topic_codes"]:
+            raise WorkspaceError(404, "这个主题中没有此方法文档。")
+        return record
 
     def method_documents(self, case_code=None, limit=100):
         if type(limit) is not int or not 1 <= limit <= 200:
@@ -1443,7 +1461,8 @@ class WorkspaceStore:
             if case_code:
                 rows = db.execute(
                     f"SELECT {METHOD_DOC_FIELDS} FROM method_documents"
-                    " WHERE case_code=? ORDER BY fetched_at DESC LIMIT ?",
+                    " WHERE id IN (SELECT document_id FROM method_document_topics WHERE case_code=?)"
+                    " ORDER BY fetched_at DESC LIMIT ?",
                     (case_code, limit),
                 ).fetchall()
             else:
@@ -1451,7 +1470,7 @@ class WorkspaceStore:
                     f"SELECT {METHOD_DOC_FIELDS} FROM method_documents"
                     " ORDER BY fetched_at DESC LIMIT ?", (limit,),
                 ).fetchall()
-        return [self.method_document_view(row, include_text=False) for row in rows]
+        return [self.method_document_view(row, include_text=False, case_code=case_code) for row in rows]
 
     def save_method_document(self, payload):
         payload = ensure_object(payload)
@@ -1474,8 +1493,8 @@ class WorkspaceStore:
                 document_id = existing["id"]
                 db.execute(
                     "UPDATE method_documents SET source=?, source_label=?, title=?,"
-                    " text=?, case_code=?, fetched_at=? WHERE id=?",
-                    (source, source_label, title, text, case_code, fetched_at, document_id),
+                    " text=?, fetched_at=? WHERE id=?",
+                    (source, source_label, title, text, fetched_at, document_id),
                 )
             else:
                 db.execute(
@@ -1484,16 +1503,31 @@ class WorkspaceStore:
                     (document_id, source, source_label, url, title, text, case_code,
                      fetched_at),
                 )
+            topic_link = db.execute(
+                "INSERT OR IGNORE INTO method_document_topics (document_id, case_code) VALUES (?, ?)",
+                (document_id, case_code),
+            )
             row = db.execute(
                 f"SELECT {METHOD_DOC_FIELDS} FROM method_documents WHERE id=?",
                 (document_id,),
             ).fetchone()
-            record = self.method_document_view(row)
-            record["created"] = existing is None
+            record = self.method_document_view(row, case_code=case_code)
+            record["created"] = bool(topic_link.rowcount)
             return record
 
-    def remove_method_document(self, document_id):
+    def remove_method_document(self, document_id, case_code=None):
         with self.connect(write=True) as db:
+            if case_code:
+                link = db.execute("DELETE FROM method_document_topics WHERE document_id=? AND case_code=?",
+                                  (document_id, case_code))
+                if not link.rowcount:
+                    raise WorkspaceError(404, "这个主题中没有此方法文档。")
+                remaining = db.execute("SELECT case_code FROM method_document_topics WHERE document_id=?"
+                                       " ORDER BY case_code LIMIT 1", (document_id,)).fetchone()
+                if remaining:
+                    db.execute("UPDATE method_documents SET case_code=? WHERE id=? AND case_code=?",
+                               (remaining["case_code"], document_id, case_code))
+                    return
             cursor = db.execute(
                 "DELETE FROM method_documents WHERE id=?", (document_id,))
             if not cursor.rowcount:

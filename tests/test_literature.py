@@ -10,9 +10,10 @@ from urllib.parse import parse_qs, urlsplit
 from context import SRC  # noqa: F401  (adds src/ to sys.path)
 
 from literature import (
-    LiteratureStore, STOPWORDS, article_record, arxiv_records, dataset_record,
+    CASES, CASE_TOPICS, DATASET_QUERIES, LiteratureStore, STOPWORDS, article_record, arxiv_records, dataset_record,
     fetch_records, inverted_abstract,
 )
+from research_topics import BUILT_IN_TOPICS
 from workspace_store import WorkspaceError, WorkspaceStore
 
 
@@ -113,6 +114,42 @@ class LiteratureMigrationTests(unittest.TestCase):
 
 
 class LiteratureTopicTests(unittest.TestCase):
+    def test_every_builtin_topic_has_literature_defaults(self):
+        for settings in (CASES, CASE_TOPICS, DATASET_QUERIES):
+            self.assertEqual(set(settings), set(BUILT_IN_TOPICS))
+
+    def test_new_builtin_topics_collect_papers_datasets_and_share_a_paper(self):
+        topics = {"CV": ("image segmentation object detection", "image segmentation"),
+                  "STAT": ("causal inference statistical methods", "time series"),
+                  "DS": ("anomaly detection machine learning", "anomaly detection")}
+        paper = {"DOI": "10.1000/topic-study", "title": ["A study of data methods"]}
+        dataset = {"id": 912, "metadata": {
+            "title": "Public dataset", "description": "Measurements", "publication_date": "2025-01-01",
+            "access_right": "open", "resource_type": {"type": "dataset"}, "doi": "10.5281/zenodo.912",
+        }}
+        with tempfile.TemporaryDirectory() as temp:
+            library = LiteratureStore(WorkspaceStore(Path(temp) / "workspace.sqlite3"))
+            for code, (article_query, dataset_query) in topics.items():
+                with self.subTest(code=code):
+                    with patch("literature.fetch_records", side_effect=[[paper], [dataset]]) as fetch:
+                        self.assertEqual(library.collect({"case": code})["added"], 1)
+                        self.assertEqual(library.collect({"case": code, "kind": "dataset"})["added"], 1)
+                    self.assertEqual([call.args for call in fetch.call_args_list],
+                                     [("Crossref", article_query, 6), ("Zenodo", dataset_query, 6)])
+                    article, = library.list(code)["articles"]
+                    public_data, = library.list(code, "dataset")["articles"]
+                    self.assertEqual(article["doi"], paper["DOI"])
+                    self.assertEqual(public_data["doi"], dataset["metadata"]["doi"])
+                    self.assertEqual(library.export(code)["case"], code)
+            article_id = library.list("CV")["articles"][0]["id"]
+            self.assertEqual(library.list("MED")["total"], 0)
+            self.assertTrue(library.save_to_topic(article_id, "MED")["added"])
+            self.assertEqual(library.list("MED")["articles"][0]["id"], article_id)
+            self.assertTrue(all(library.has_record(code, article_id, "article") for code in topics))
+            citation = {"title": paper["title"][0], "doi": paper["DOI"]}
+            self.assertEqual(library.save_citation({"case": "CV", "citation": citation}),
+                             {"article_id": article_id, "added": False})
+
     def test_citation_lookup_matches_crawled_doi_and_keeps_new_topic_link_visible(self):
         with tempfile.TemporaryDirectory() as temp:
             library = LiteratureStore(WorkspaceStore(Path(temp) / "workspace.sqlite3"))

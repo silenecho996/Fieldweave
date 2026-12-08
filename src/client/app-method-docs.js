@@ -11,9 +11,12 @@ let methodDocsSources = [];
 let methodDocs = [];
 let methodDocCurrent = null;
 let methodDocsBusy = false;
+let methodDocsOpenRevision = 0;
+let methodDocsRevision = 0;
+let methodDocDetailRevision = 0;
 
 function methodDocCaseLabel(code) {
-  return cases.find((item) => item.code === code)?.label || code;
+  return caseLabel(code);
 }
 
 function methodDocDate(value) {
@@ -39,18 +42,7 @@ function setMethodDocsBusy(value) {
 }
 
 function fillMethodDocCases() {
-  const previous = methodDocsCase.value;
-  methodDocsCase.replaceChildren(...cases.map((item) => {
-    const option = element("option", "", item.label);
-    option.value = item.code;
-    return option;
-  }));
-  if (previous && cases.some((item) => item.code === previous)) {
-    methodDocsCase.value = previous;
-  } else {
-    methodDocsCase.value = cases.some((item) => item.code === active.case_code)
-      ? active.case_code : (cases[0]?.code || "");
-  }
+  fillLiteratureTopicSelect(methodDocsCase, methodDocsCase.value || lastLiteratureCase || active.case_code);
 }
 
 function fillMethodDocSources() {
@@ -100,12 +92,15 @@ function renderMethodDocs() {
 }
 
 async function loadMethodDocs() {
+  const revision = ++methodDocsRevision;
   const code = methodDocsCase.value;
   try {
     const data = await request("/api/method-docs?case=" + encodeURIComponent(code));
+    if (revision !== methodDocsRevision) return;
     methodDocs = data.documents || [];
     renderMethodDocs();
   } catch (error) {
+    if (revision !== methodDocsRevision) return;
     methodDocsMessage.textContent = error.message;
     methodDocsList.replaceChildren(element("p", "file-empty", error.message));
   }
@@ -118,7 +113,7 @@ async function loadMethodDocRunStatus() {
     if (!run) return;
     const source = methodDocsSources.find((item) => item.key === run.source);
     methodDocsMessage.textContent =
-      `上次采集：${source?.label || run.source} / ${run.case_code}`
+      `上次采集：${source?.label || run.source} / ${methodDocCaseLabel(run.case_code)}`
       + ` · 新增 ${run.created}，更新 ${run.updated}`
       + (run.errors?.length ? `，${run.errors.length} 个页面失败` : "");
   } catch {
@@ -147,11 +142,16 @@ function renderMethodDoc(document) {
 
 async function selectMethodDoc(id) {
   if (methodDocsBusy) return;
+  const listing = methodDocsRevision;
+  const detail = ++methodDocDetailRevision;
+  const isCurrent = () => listing === methodDocsRevision && detail === methodDocDetailRevision && methodDocsDialog.open;
   try {
-    const data = await request("/api/method-docs/" + id);
+    const data = await request("/api/method-docs/" + id + "?case=" + encodeURIComponent(methodDocsCase.value));
+    if (!isCurrent()) return;
     renderMethodDoc(data.document);
     renderMethodDocs();
   } catch (error) {
+    if (!isCurrent()) return;
     methodDocsMessage.textContent = error.message;
   }
 }
@@ -180,10 +180,10 @@ async function generateMethodDocCandidates(document) {
 
 async function removeMethodDoc(document) {
   if (methodDocsBusy) return;
-  if (!window.confirm(`确认移出「${document.title}」？`)) return;
+  if (!window.confirm(`确认从当前主题移出「${document.title}」？`)) return;
   setMethodDocsBusy(true);
   try {
-    await request(`/api/method-docs/${document.id}/remove`, {});
+    await request(`/api/method-docs/${document.id}/remove`, { case: methodDocsCase.value });
     if (methodDocCurrent?.id === document.id) {
       methodDocCurrent = null;
       methodDocPlaceholder("选择一份方法文档查看正文");
@@ -199,10 +199,15 @@ async function removeMethodDoc(document) {
 
 async function openMethodDocs() {
   if (!ready || busy) return;
+  const revision = ++methodDocsOpenRevision;
   fillMethodDocCases();
   if (!methodDocsDialog.open) methodDocsDialog.showModal();
   methodDocsMessage.textContent = "仅采集配置中的白名单站点，并遵守 robots.txt";
-  await loadMethodDocSources();
+  await Promise.all([loadMethodDocSources(), loadLiteratureTopics().catch((error) => {
+    methodDocsMessage.textContent = error.message;
+  })]);
+  if (revision !== methodDocsOpenRevision || !methodDocsDialog.open) return;
+  fillMethodDocCases();
   await loadMethodDocs();
   await loadMethodDocRunStatus();
   if (!methodDocCurrent) {
@@ -214,6 +219,7 @@ byId("show-method-docs").addEventListener("click", openMethodDocs);
 byId("method-docs-close").addEventListener("click", () => methodDocsDialog.close());
 methodDocsCase.addEventListener("change", () => {
   methodDocCurrent = null;
+  methodDocsList.replaceChildren(element("p", "file-empty", "正在读取…"));
   methodDocPlaceholder("选择一份方法文档查看正文");
   loadMethodDocs();
 });
@@ -222,7 +228,7 @@ methodDocsCollect.addEventListener("click", async () => {
   const source = methodDocsSource.value;
   const caseCode = methodDocsCase.value;
   if (!source || !caseCode) {
-    methodDocsMessage.textContent = "请选择文档来源和研究案例";
+    methodDocsMessage.textContent = "请选择文档来源和研究主题";
     return;
   }
   setMethodDocsBusy(true);

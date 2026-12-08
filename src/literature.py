@@ -42,22 +42,42 @@ CASE_TOPICS = {
         "anti-money laundering detection", "graph neural network financial risk",
         "financial stress testing",
     ),
+    "CV": (
+        "image segmentation", "object detection", "image classification",
+        "visual anomaly detection", "multi-object tracking",
+    ),
+    "STAT": (
+        "causal inference", "design of experiments", "time series forecasting",
+        "missing data multiple imputation", "hierarchical regression",
+    ),
+    "DS": (
+        "anomaly detection machine learning", "probability calibration",
+        "supervised learning tabular data", "class imbalance classification",
+        "data drift monitoring",
+    ),
 }
 EXPAND_PROVIDERS = {
     "MED": ("Europe PMC", "arXiv"),
     "EPI": ("Europe PMC", "OpenAlex"),
     "FIN": ("OpenAlex", "Crossref"),
+    "CV": ("Crossref", "arXiv"),
 }
 CASES = {
     "MED": ("Europe PMC", '"liver segmentation"'),
     "EPI": ("Europe PMC", '"time-varying reproduction number"'),
     "FIN": ("Crossref", "credit risk default prediction logistic regression"),
+    "CV": ("Crossref", "image segmentation object detection"),
+    "STAT": ("Crossref", "causal inference statistical methods"),
+    "DS": ("Crossref", "anomaly detection machine learning"),
 }
 MAX_RECORDS = 10
 MAX_METADATA = 3 * 1024 * 1024
 MAX_ARTICLE = 4 * 1024 * 1024
 MAX_DATA_FILE = 10 * 1024 * 1024
-DATASET_QUERIES = {"MED": "liver segmentation", "EPI": "influenza", "FIN": "loan default"}
+DATASET_QUERIES = {
+    "MED": "liver segmentation", "EPI": "influenza", "FIN": "loan default",
+    "CV": "image segmentation", "STAT": "time series", "DS": "anomaly detection",
+}
 PMCID = re.compile(r"PMC[0-9]+")
 DOI = re.compile(r"10\.\d{4,}/[^\s]+", re.IGNORECASE)
 OPEN_LICENSE = re.compile(r"https?://creativecommons\.org/(?:licenses/[^/\s]+|publicdomain/(?:zero|mark))/[0-9.]+/?", re.I)

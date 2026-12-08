@@ -17,15 +17,6 @@ let bulkImportCandidates = new Map();
 
 function fillBulkImportCases() {
   const current = bulkImportCase.value || lastLiteratureCase || active.case_code;
-  if (bulkImportType.value === "document") {
-    bulkImportCase.replaceChildren(...cases.map((item) => {
-      const option = element("option", "", item.label);
-      option.value = item.code;
-      return option;
-    }));
-    bulkImportCase.value = cases.some((item) => item.code === current) ? current : cases[0]?.code;
-    return;
-  }
   fillLiteratureTopicSelect(bulkImportCase, current);
 }
 
@@ -47,8 +38,8 @@ function updateBulkImportSelection(showCount = true) {
 function renderBulkImportItems(checked = []) {
   if (!bulkImportItems.length) {
     const message = bulkImportType.value === "document"
-      ? "这个案例还没有方法文档，请先在「方法文档」中采集"
-      : "这个案例还没有文献，请先在「文献与数据」中采集";
+      ? "这个主题还没有方法文档，请先在「方法文档」中采集"
+      : "这个主题还没有文献，请先在「文献与数据」中采集";
     bulkImportMessage.textContent = message;
     bulkImportList.replaceChildren(element("p", "file-empty", message));
     bulkImportGenerate.disabled = true;
@@ -198,9 +189,6 @@ async function openBulkImport() {
     return;
   }
   if (!bulkImportDialog.open || bulkImportBusy) return;
-  if (!bulkImportCase.value && literatureTopics.some((item) => item.code === lastLiteratureCase)) {
-    bulkImportType.value = "article";
-  }
   fillBulkImportCases();
   loadBulkImportItems();
 }

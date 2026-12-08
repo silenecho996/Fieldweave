@@ -18,6 +18,7 @@ from app import (
     validate_question,
 )
 from search import load_entries
+from research_topics import BUILT_IN_TOPICS, entry_topics
 from unittest.mock import patch
 
 from workspace_store import WorkspaceStore
@@ -478,7 +479,7 @@ class AlignmentTests(unittest.TestCase):
             "evidence_ids": ["MED-04", "FIN-01", "XXX-99"], "confidence": "medium",
         }, ensure_ascii=False)
         payload = {"source_case": "MED", "target_case": "FIN", "task": "term",
-                   "input": "病灶分割"}
+                   "input": "病灶分割与违约概率"}
         with patch("app.generate", return_value=(model_output, "")) as generate:
             result = analyze_alignment(
                 payload, entries, SimpleNamespace(provider="deepseek"))
@@ -506,11 +507,111 @@ class AlignmentTests(unittest.TestCase):
         with patch("app.generate", return_value=(model_output, "")):
             result = analyze_alignment(
                 {"source_case": "MED", "target_case": "FIN", "task": "term",
-                 "input": "病灶分割"},
+                 "input": "比较 MED-01 和 FIN-04"},
                 entries, SimpleNamespace(provider="deepseek"))
         self.assertEqual([ref["entry_id"] for ref in result["references"]],
                          ["MED-01", "FIN-04"])
         self.assertEqual(result["references"][0]["case_name"], "医学影像")
+
+    def test_custom_topics_can_supply_both_sides_of_alignment(self):
+        topics = [{"code": "TOP123", "label": "城市规划"}, {"code": "TOP456", "label": "图算法"}]
+        entries = [alignment_entry("TOP123-01", "TOP123", "可达性", "到医院的距离"),
+                   alignment_entry("TOP456-01", "TOP456", "最短路径", "最小路网距离"),
+                   alignment_entry("MED-04", "MED", "UNet++", "病灶分割")]
+        payload = {"source_case": "TOP123", "target_case": "TOP456", "task": "term",
+                   "input": "路网距离与可达性"}
+        answer = json.dumps({"target_concept": "最短路径", "confidence": "medium",
+                             "evidence_ids": ["TOP123-01", "TOP456-01", "MED-04"]})
+        with patch("app.generate", return_value=(answer, "")) as model:
+            result = analyze_alignment(payload, entries, SimpleNamespace(provider="deepseek"), topics=topics)
+        self.assertEqual([ref["case_name"] for ref in result["references"]], ["城市规划", "图算法"])
+        self.assertEqual(result["notice"], "")
+        prompt = json.loads(model.call_args.args[2])
+        self.assertEqual(prompt["目标案例"]["名称"], "图算法")
+        self.assertEqual([entry["条目编号"] for entry in prompt["知识库条目"]], ["TOP123-01", "TOP456-01"])
+
+    def test_missing_local_evidence_still_allows_a_labeled_draft(self):
+        topic = {"code": "TOP123", "label": "城市规划"}
+        payload = {"source_case": "MED", "target_case": topic["code"], "task": "compare", "input": "图像分割"}
+        entry = alignment_entry("MED-01", "MED", "U-Net", "图像分割")
+        answer = json.dumps({"consensus": ["先定义可测量的目标"], "confidence": "high",
+                             "evidence_ids": ["MED-01", "TOP123-01"]})
+        for entries in ([entry], []):
+            with self.subTest(entries=entries), patch("app.generate", return_value=(answer, "")) as model:
+                result = analyze_alignment(payload, entries, SimpleNamespace(provider="deepseek"), topics=[topic])
+                self.assertIn("目标学科「城市规划」暂无已入库的知识条目", result["notice"])
+                self.assertEqual("源学科" in result["notice"], not entries)
+                self.assertEqual(result["confidence"], "low")
+                self.assertEqual(result["consensus"], ["先定义可测量的目标"])
+                self.assertEqual(result["evidence_ids"], ["MED-01"] if entries else [])
+                self.assertEqual(json.loads(model.call_args.args[2])["目标案例"]["本地条目数"], 0)
+
+    def test_existing_methods_are_shared_without_relabeling_their_evidence(self):
+        self.assertEqual(list(BUILT_IN_TOPICS), ["MED", "EPI", "FIN", "CV", "STAT", "DS"])
+        entries = {entry["entry_id"]: entry for entry in load_entries(KNOWLEDGE_DB)}
+        self.assertEqual(entry_topics(entries["MED-01"]), ("MED", "CV"))
+        self.assertEqual(entry_topics(entries["EPI-03"]), ("EPI", "STAT"))
+        self.assertEqual(entry_topics(entries["FIN-04"]), ("FIN", "DS"))
+        self.assertEqual(entry_topics(entries["EPI-01"]), ("EPI",))
+        payload = {"source_case": "MED", "target_case": "CV", "task": "term", "input": "图像分割"}
+        answer = json.dumps({"target_concept": "图像分割", "confidence": "high", "evidence_ids": ["MED-01"]})
+        with patch("app.generate", return_value=(answer, "")) as model:
+            result = analyze_alignment(payload, [entries["MED-01"]], SimpleNamespace(provider="deepseek"))
+        prompt = json.loads(model.call_args.args[2])
+        self.assertEqual(len(prompt["知识库条目"]), 1)
+        self.assertEqual(prompt["知识库条目"][0]["关联主题"], ["MED", "CV"])
+        self.assertEqual(result["references"][0]["case_name"], "医学影像")
+        self.assertEqual(result["references"][0]["topic_codes"], ["MED", "CV"])
+        self.assertEqual(result["confidence"], "low")
+        self.assertIn("目标学科「计算机视觉」本轮使用了其他主题共享的案例依据", result["notice"])
+
+    def test_discipline_can_cite_a_shared_entry_when_original_case_is_not_selected(self):
+        entries = [alignment_entry("EPI-03", "EPI", "ARIMA", "时间序列预测"),
+                   alignment_entry("FIN-04", "FIN", "Isolation Forest", "异常检测")]
+        answer = json.dumps({"source_concept": "预测", "target_concept": "异常检测", "confidence": "medium",
+                             "evidence_ids": ["EPI-03", "FIN-04"]})
+        with patch("app.generate", return_value=(answer, "")):
+            result = analyze_alignment({"source_case": "STAT", "target_case": "DS", "task": "term", "input": "时间序列预测与异常检测"},
+                                       entries, SimpleNamespace(provider="deepseek"))
+        for label in ("统计学", "数据科学"):
+            self.assertIn(f"学科「{label}」本轮使用了其他主题共享的案例依据", result["notice"])
+        self.assertEqual([ref["case_name"] for ref in result["references"]], ["传染病传播", "金融风险"])
+
+    def test_broad_imaging_term_splits_usable_tasks_with_an_uneven_catalog(self):
+        entries = list(load_entries(KNOWLEDGE_DB)) + [
+            alignment_entry(f"MED-{index}", "MED", "无关方法", "远程门诊预约") for index in range(500, 600)]
+        answer = json.dumps({"source_concept": "病灶分析", "target_concept": "按目的选择", "confidence": "high",
+                             "evidence_ids": ["MED-09", "MED-500", "FIN-04"]})
+        with patch("app.generate", return_value=(answer, "")) as model:
+            result = analyze_alignment({"source_case": "MED", "target_case": "CV", "task": "term", "input": "病灶分析"},
+                                       entries, SimpleNamespace(provider="deepseek"))
+        prompt = json.loads(model.call_args.args[2])
+        self.assertGreater(prompt["源案例"]["本轮提供条目数"], 0)
+        self.assertEqual({row["task"] for row in result["task_options"]}, {"图像分割", "目标检测", "图像分类"})
+        self.assertIn("MED-09", result["evidence_ids"])
+        self.assertNotIn("MED-500", result["evidence_ids"])
+        self.assertNotIn("源学科", result["notice"])
+        self.assertIn("独立依据待补充", result["notice"])
+
+    def test_short_subject_fallback_filters_both_sizes_and_includes_shared_origins(self):
+        entries = [alignment_entry("FIN-04", "FIN", "Isolation Forest", "交易筛查"),
+                   alignment_entry("DS-01", "DS", "筛查", "交易数据"),
+                   alignment_entry("DS-02", "DS", "光谱分解", "天体测量")] + [
+                       alignment_entry(f"FIN-{index}", "FIN", "无关方法", "基金利率") for index in range(500, 545)]
+        answer = json.dumps({"target_concept": "风险筛查", "confidence": "medium",
+                             "evidence_ids": ["FIN-04", "DS-01", "DS-02"]})
+        with patch("app.generate", return_value=(answer, "")) as model:
+            result = analyze_alignment({"source_case": "FIN", "target_case": "DS", "task": "term", "input": "交易分析"},
+                                       entries, SimpleNamespace(provider="deepseek"))
+        self.assertEqual(result["evidence_ids"], ["FIN-04", "DS-01"])
+        self.assertEqual(result["notice"], "")
+        self.assertEqual(len(json.loads(model.call_args.args[2])["知识库条目"]), 2)
+
+    def test_unregistered_topic_is_rejected_before_model_call(self):
+        with patch("app.generate") as model, self.assertRaises(RequestError):
+            analyze_alignment({"source_case": "MED", "target_case": "TOP123", "task": "term", "input": "术语"},
+                              [], SimpleNamespace(provider="deepseek"))
+        model.assert_not_called()
 
     def test_human_edit_only_changes_allowed_fields(self):
         current = {"target_concept": "异常检测", "relation": "旧关系",

@@ -29,6 +29,45 @@ class WorkspaceTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_method_document_survives_collection_and_removal_in_multiple_topics(self):
+        document = {"source": "sklearn", "source_label": "scikit-learn", "url": "https://example.org/guide",
+                    "title": "Guide", "text": "Original text", "case_code": "FIN"}
+        saved = self.store.save_method_document(document)
+        recaptured = self.store.save_method_document({**document, "case_code": "DS", "text": "Updated text"})
+        self.assertTrue(saved["created"])
+        self.assertTrue(recaptured["created"])
+        self.assertEqual(saved["id"], recaptured["id"])
+        self.assertEqual(recaptured["topic_codes"], ["DS", "FIN"])
+        self.assertFalse(self.store.save_method_document({**document, "case_code": "DS"})["created"])
+        self.assertEqual(self.store.method_documents("FIN")[0]["case_code"], "FIN")
+        self.assertEqual(self.store.method_documents("DS")[0]["case_code"], "DS")
+        self.assertEqual(len(self.store.method_documents()), 1)
+        self.assertEqual(self.store.method_document(saved["id"], "DS")["case_code"], "DS")
+        with self.assertRaises(WorkspaceError):
+            self.store.method_document(saved["id"], "MED")
+        self.store.remove_method_document(saved["id"], "FIN")
+        reopened = WorkspaceStore(self.store.path)
+        self.assertEqual(reopened.method_documents("FIN"), [])
+        self.assertEqual(reopened.method_document(saved["id"])["topic_codes"], ["DS"])
+        self.assertEqual(reopened.method_document(saved["id"])["case_code"], "DS")
+        reopened.remove_method_document(saved["id"], "DS")
+        self.assertEqual(reopened.method_documents(), [])
+
+    def test_legacy_method_document_retains_original_topic_after_open(self):
+        document_id = uuid.uuid4().hex
+        with self.store.connect(write=True) as db:
+            db.execute("INSERT INTO method_documents (id, source, source_label, url, title, text, case_code, fetched_at)"
+                       " VALUES (?, 'sklearn', 'scikit-learn', 'https://example.org/guide', 'Guide', 'Old text', 'FIN', 1)",
+                       (document_id,))
+        reopened = WorkspaceStore(self.store.path)
+        legacy = reopened.method_document(document_id, "FIN")
+        self.assertEqual(legacy["topic_codes"], ["FIN"])
+        self.assertEqual(legacy["text"], "Old text")
+        self.assertEqual(reopened.method_documents("FIN")[0]["id"], document_id)
+        reopened.remove_method_document(document_id)
+        with reopened.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM method_document_topics WHERE document_id=?", (document_id,)).fetchone())
+
     def turn(self, question="肝脏分割有哪些方法？"):
         return {
             "question": question,

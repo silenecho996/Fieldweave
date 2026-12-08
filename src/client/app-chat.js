@@ -451,10 +451,43 @@ function mappingCard(item, index, refs, lead) {
   return card;
 }
 
+function countLinkedPapers(items, refs) {
+  const groups = [];
+  for (const item of items) {
+    for (const paper of refs.get(item.entry_id)?.papers || []) {
+      if (!paper.title || !paper.urls.length) continue;
+      const title = paper.title.normalize("NFKC").replace(/\s*\((?:19|20)\d{2}\)$/, "")
+        .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+      const keys = new Set(title ? ["title:" + title] : []);
+      for (const url of paper.urls) {
+        const host = url.hostname.replace(/^www\./, "");
+        const path = url.pathname.replace(/\/$/, "");
+        if (host === "doi.org" || host === "dx.doi.org") {
+          keys.add("doi:" + path.slice(1).toLowerCase().replace(/(arxiv\..+)v\d+$/, "$1"));
+        } else if (host === "arxiv.org" && /^\/(abs|pdf)\//.test(path)) {
+          keys.add("doi:10.48550/arxiv." + path.replace(/^\/(abs|pdf)\//, "")
+            .replace(/(?:v\d+)?(?:\.pdf)?$/, "").toLowerCase());
+        } else {
+          keys.add(host + path + url.search);
+        }
+      }
+      for (let i = groups.length - 1; i >= 0; i -= 1) {
+        if (![...groups[i]].some((key) => keys.has(key))) continue;
+        for (const key of groups[i]) keys.add(key);
+        groups.splice(i, 1);
+      }
+      groups.push(keys);
+    }
+  }
+  return groups.length;
+}
+
 function evidenceDrawer(items, index, refs, caseCode) {
   const evidence = element("details", "evidence");
   evidence.addEventListener("toggle", () => { if (evidence.open) checkCitationControls(evidence); });
-  evidence.append(element("summary", "", "参考依据 · " + items.length + " 条"));
+  const papers = countLinkedPapers(items, refs);
+  evidence.append(element("summary", "", `参考依据 · ${items.length} 条知识库记录`
+    + (papers ? ` · ${papers} 篇文献` : "")));
   for (const item of items) {
     const entry = element("article", "reference");
     entry.id = sourceId(index, item.entry_id);
@@ -639,7 +672,7 @@ function matchingResults(payload, index, refs, overview) {
   });
   if (details.length) {
     const fold = element("details", "match-details");
-    const label = payload.answer || payload.guidance || payload.background_only ? "查看知识库依据"
+    const label = payload.answer || payload.guidance || payload.background_only ? "查看知识库条目"
       : overview && payload.mode === "method" ? "其他方法的完整条目"
       : overview ? "其他概念关系" : "其他匹配";
     fold.append(element("summary", "", label + " · " + details.length + " 条"));
@@ -671,6 +704,10 @@ function distinctClaimProofs(claims, refs) {
     seen.add(key);
     return true;
   });
+}
+
+function replyNotice(payload) {
+  return payload.results?.length ? "" : payload.notice?.trim() || "";
 }
 
 function renderReply(turn, index, view) {
@@ -753,12 +790,8 @@ function renderReply(turn, index, view) {
   if (payload.results.length && (!overview || payload.results.length > 1)) {
     body.append(matchingResults(payload, index, refs, overview));
   }
-  const notice = overview && ["insufficient", "unavailable"].includes(payload.verification?.status)
-    ? "模型正文未保留，已显示知识库中可核对的说明。"
-    : payload.notice;
+  const notice = replyNotice(payload);
   if (notice) body.append(element("p", "reply-note", statusText(notice)));
-  const coverage = coverageNote(payload, turn);
-  if (coverage) body.append(coverage);
   const citationCase = payload.retrieval_case || turn.caseCode;
   if (payload.references.length) body.append(evidenceDrawer(payload.references, index, refs, citationCase));
   if (payload.external_sources?.length) body.append(externalSources(payload.external_sources, index, {
@@ -769,24 +802,6 @@ function renderReply(turn, index, view) {
   if (payload.source !== "conversation") body.append(replyActions(turn, payload, index));
 }
 
-function coverageNote(payload, turn) {
-  if (["general", "external", "files", "library", "insufficient"].includes(payload.kind)
-      || payload.source === "conversation") return null;
-  const evidence = payload.references?.length || 0;
-  const published = payload.published_sources?.length || 0;
-  if (evidence >= 3 || evidence + published >= 3) return null;
-  const note = element("aside", "coverage-note");
-  const message = element("p");
-  message.append(
-    element("strong", "coverage-note-lead", "本地证据较少"),
-    "：知识库命中 " + evidence + " 条，相关采集文献 " + published
-      + " 篇。可以补充研究对象、数据类型或方法名，或采集更多文献。",
-  );
-  note.append(message);
-  note.append(button("file-action", "打开文献与数据", () => openLiterature(payload.retrieval_case || turn.caseCode)));
-  return note;
-}
-
 function plainReply(payload) {
   if ((payload.answer && !payload.list_only) || payload.guidance) {
     return [payload.answer, payload.guidance && "条件式建议\n" + payload.guidance].filter(Boolean).join("\n\n");
@@ -794,7 +809,8 @@ function plainReply(payload) {
   const lines = [];
   const overview = localReplyOverview(payload);
   if (payload.answer || overview) lines.push(payload.answer || overview, "");
-  if (payload.notice) lines.push(payload.notice);
+  const notice = replyNotice(payload);
+  if (notice) lines.push(notice);
   const results = payload.results || [];
   const additional = overview ? (payload.mode === "concept" ? results.slice(1) : []) : results;
   for (const item of additional) {

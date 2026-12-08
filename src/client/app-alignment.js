@@ -19,7 +19,7 @@ const ALIGNMENT_STATUSES = { pending: "待确认", accepted: "已采纳", reject
 const ALIGNMENT_CONFIDENCE = { low: "低", medium: "中", high: "高" };
 
 function alignmentCaseLabel(code) {
-  return cases.find((item) => item.code === code)?.label || code;
+  return caseLabel(code);
 }
 
 function alignmentDate(value) {
@@ -37,23 +37,16 @@ function alignmentExternalLink(url, label) {
 }
 
 function fillAlignmentCases() {
-  const options = cases.map((item) => {
-    const option = element("option", "", item.label);
-    option.value = item.code;
-    return option;
-  });
-  for (const select of [alignmentSource, alignmentTarget]) {
-    const previous = select.value;
-    select.replaceChildren(...options.map((option) => option.cloneNode(true)));
-    if (previous && cases.some((item) => item.code === previous)) select.value = previous;
-  }
-  if (!alignmentSource.value) {
-    alignmentSource.value = cases.some((item) => item.code === active.case_code)
-      ? active.case_code : (cases[0]?.code || "");
-  }
-  if (!alignmentTarget.value || alignmentTarget.value === alignmentSource.value) {
-    alignmentTarget.value = cases.find((item) => item.code !== alignmentSource.value)?.code || "";
-  }
+  fillLiteratureTopicSelect(alignmentSource, alignmentSource.value || active.case_code);
+  fillAlignmentTarget();
+}
+
+function fillAlignmentTarget() {
+  const source = alignmentSource.value;
+  const alternatives = researchTopics().filter((item) => item.code !== source);
+  const target = alternatives.find((item) => item.code === alignmentTarget.value) || alternatives[0];
+  fillLiteratureTopicSelect(alignmentTarget, target?.code || "", { disabledCode: source });
+  if (!target) alignmentTarget.value = "";
 }
 
 function alignmentPlaceholder(message) {
@@ -62,7 +55,7 @@ function alignmentPlaceholder(message) {
 
 function setAlignmentBusy(value) {
   alignmentBusy = value;
-  alignmentAnalyze.disabled = value || !ready || busy || cases.length < 2;
+  alignmentAnalyze.disabled = value || !ready || busy || !alignmentSource.value || !alignmentTarget.value;
   alignmentSource.disabled = value;
   alignmentTarget.disabled = value;
   alignmentTask.disabled = value;
@@ -71,7 +64,7 @@ function setAlignmentBusy(value) {
 
 function updateAlignmentMeta() {
   alignmentMeta.textContent = modelConfigured
-    ? "选择源学科和目标学科，AI 分析会自动保存并等待人工确认"
+    ? "分析会保存为待确认。可在「文献与数据」新建主题。"
     : "未配置模型：可以查看历史记录，新分析需要先在 API 设置中配置模型";
   setAlignmentBusy(alignmentBusy);
 }
@@ -152,6 +145,12 @@ function renderAlignment(record) {
     alignmentResult.append(alignmentSection("概念对应", concept));
   }
 
+  if (result.task_options?.length) {
+    alignmentResult.append(alignmentSection("按研究目的选择任务", alignmentPairs(
+      result.task_options, "goal", [["task", "对应任务"], ["output", "输出"]],
+    )));
+  }
+
   const listSections = [
     ["共同点", result.same],
     ["适用条件", result.conditions],
@@ -192,6 +191,11 @@ function renderAlignment(record) {
         reference.method || reference.concept,
       );
       item.append(heading);
+      const related = [record.source_case, record.target_case].filter((code) =>
+        code !== reference.case_code && reference.topic_codes?.includes(code));
+      if (related.length) {
+        item.append(element("p", "file-meta", "共享到「" + related.map(alignmentCaseLabel).join("、") + "」"));
+      }
       if (reference.concept) item.append(element("p", "file-meta", reference.concept));
       if (reference.text) {
         const text = String(reference.text);
@@ -314,8 +318,9 @@ function renderAlignmentHistory() {
   alignmentHistory.replaceChildren(...alignmentRecords.map((record) => {
     const row = button("alignment-history-item", null, () => selectAlignment(record));
     row.setAttribute("aria-pressed", String(alignmentCurrent?.id === record.id));
-    const title = element("strong", "",
-      `${alignmentCaseLabel(record.source_case)} → ${alignmentCaseLabel(record.target_case)}`);
+    const sourceLabel = record.result?.source_label || alignmentCaseLabel(record.source_case);
+    const targetLabel = record.result?.target_label || alignmentCaseLabel(record.target_case);
+    const title = element("strong", "", `${sourceLabel} → ${targetLabel}`);
     const summary = element("small", "", record.input || "");
     const meta = element("span", "alignment-history-meta",
       `${ALIGNMENT_TASKS[record.task] || record.task} · ${ALIGNMENT_STATUSES[record.status] || "待确认"}`);
@@ -334,7 +339,7 @@ async function loadAlignmentHistory() {
   }
 }
 
-function openAlignment() {
+async function openAlignment() {
   if (!ready || busy) return;
   fillAlignmentCases();
   if (!alignmentDialog.open) alignmentDialog.showModal();
@@ -343,14 +348,22 @@ function openAlignment() {
     alignmentPlaceholder("选择源学科和目标学科，然后输入要比较的术语或研究问题。");
   }
   loadAlignmentHistory();
+  try {
+    await loadLiteratureTopics();
+    if (alignmentDialog.open) {
+      fillAlignmentCases();
+      updateAlignmentMeta();
+    }
+  } catch (error) {
+    if (alignmentDialog.open) note("无法刷新自定义主题。" + error.message);
+  }
 }
 
 byId("show-alignment").addEventListener("click", openAlignment);
 byId("alignment-close").addEventListener("click", () => alignmentDialog.close());
 alignmentSource.addEventListener("change", () => {
-  if (alignmentTarget.value === alignmentSource.value) {
-    alignmentTarget.value = cases.find((item) => item.code !== alignmentSource.value)?.code || "";
-  }
+  fillAlignmentTarget();
+  setAlignmentBusy(alignmentBusy);
 });
 alignmentForm.addEventListener("submit", async (event) => {
   event.preventDefault();
